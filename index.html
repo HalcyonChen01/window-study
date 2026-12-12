@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>窗下 · 放学后</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#e1dfce;background:#17211e;font:14px system-ui,sans-serif}
+main{max-width:840px;margin:auto;padding:clamp(14px,3vw,40px)}
+header{display:flex;align-items:center;justify-content:space-between;gap:16px;border-bottom:1px solid #46524a;padding-bottom:14px}
+h1{font:normal 26px serif;letter-spacing:.18em;margin:0}
+small{color:#a8b1a3}
+canvas{display:block;width:100%;aspect-ratio:1;image-rendering:pixelated;touch-action:none;cursor:grab}
+nav{display:flex;align-items:center;gap:14px 20px;flex-wrap:wrap;border-top:1px solid #46524a;padding-top:16px}
+button{background:transparent;border:1px solid #526056;color:inherit;padding:9px 14px;font:inherit;cursor:pointer;min-height:40px}
+button:hover{background:#ffffff0a;border-color:#a8b1a3}
+button:focus-visible,input:focus-visible{outline:2px solid #d9c995;outline-offset:4px}
+button[aria-pressed=true]{background:#d9c995;border-color:#d9c995;color:#17211e}
+.props{display:flex;gap:10px}
+.lighting{margin-left:auto;display:flex;align-items:center;gap:10px;color:#a8b1a3;white-space:nowrap}
+input{width:136px;margin:0;accent-color:#d5c590;cursor:pointer}
+.views{display:flex;flex-wrap:wrap;gap:0;border:1px solid #526056}
+.views button{border:0;padding:8px 12px;min-height:36px}
+#status{color:#a8b1a3;line-height:1.6;min-height:1.6em;margin:12px 0 0}
+@media(max-width:680px){
+ nav{gap:14px}
+ .props{flex:1}
+ .lighting{order:3;margin-left:0;flex-basis:100%}
+ .lighting input{flex:1;max-width:240px}
+ .views{width:100%}
+ .views button{flex:1}
+}
+</style>
+<main>
+ <header><h1>窗下</h1><small>放学后 · 场景习作</small></header>
+ <canvas width="640" height="640" aria-label="荒废教室，可拖动旋转，滚轮以鼠标位置为中心缩放" title="拖动旋转 · 滚轮缩放"></canvas>
+ <nav aria-label="场景控制">
+  <div class="props" role="group" aria-label="互动道具">
+   <button id="fish" aria-pressed="false" title="选择后点击教室放鱼">🐟 金鱼群</button>
+   <button id="plane" aria-pressed="false" title="一只纸飞机会飘进来">✈ 纸飞机</button>
+   <button id="enter-mr" hidden>进入 MR</button>
+   <button id="sound" aria-pressed="false" title="点击页面开启背景音乐和音效">声音 关</button>
+  </div>
+  <label class="lighting">窗光方向 <input type="range" min="-90" max="90" value="-35" aria-label="窗光方向"></label>
+  <div class="views" role="group" aria-label="相机机位">
+   <button data-shot="0" aria-pressed="true" title="恢复远景机位">远景</button>
+   <button data-shot="1" aria-pressed="false" title="恢复人物近景机位">人物近景</button>
+   <button data-shot="2" aria-pressed="false" title="恢复桌椅中景机位">桌椅中景</button>
+  </div>
+ </nav>
+ <p id="status" role="status"></p>
+ <audio id="bg-music"  preload="auto" loop hidden></audio>
+ <audio id="memory-voices" src="assets/audio/children-memory.mp3" preload="auto" loop hidden></audio>
+</main>
+<script src="three.min.js"></script>
+<script src="character-data.js"></script>
+<script src="character.js"></script>
+<script src="posed-assets.js"></script>
+<script src="wind-garden.js"></script>
+<script src="room-assets.js"></script>
+<script src="classroom-bake.js"></script>
+<script src="decode-bake.js"></script>
+<script src="rig-data.js"></script>
+<script src="pose-rig.js"></script>
+<script src="actor-timeline.js" onerror="void 0"></script>
+<script src="scene-audio.js"></script>
+<script src="goldfish.js"></script>
+<script src="paper-plane-motion.js"></script>
+<script src="paper-plane-timeline.js" onerror="void 0"></script>
+<script src="paper-plane.js"></script>
+<script src="scene.js"></script>
+<script src="quest-mr.js"></script>
+</html>
