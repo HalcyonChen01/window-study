@@ -4,7 +4,7 @@
   if (!navigator.xr) return;
   navigator.xr.isSessionSupported('immersive-ar').then(ok => {
     button.hidden = !ok;
-    if (ok) status.textContent = 'MR v9 · 指向地面捏一下放置 · 双手捏合缩放';
+    if (ok) status.textContent = 'MR v10 · 指向地面捏一下放置 · 双手捏合缩放';
   }).catch(() => {});
 
   const xr = renderer.xr;
@@ -124,98 +124,72 @@
   const handOverlay = new T.Group();
   handOverlay.renderOrder=2000;
   scene.add(handOverlay);
-  // Punch a hand-shaped hole in the room so the headset's own view of the
-  // visitor's real hands shows through. Depth keeps it behind nearer objects.
-  // The cut fades out towards each outline, so the room meets the skin softly.
-  const handMaterial = new T.ShaderMaterial({transparent:true, depthTest:true, depthWrite:false,
-    blending:T.CustomBlending, blendSrc:T.ZeroFactor, blendDst:T.OneMinusSrcAlphaFactor,
-    blendSrcAlpha:T.ZeroFactor, blendDstAlpha:T.OneMinusSrcAlphaFactor,
-    vertexShader:`varying vec3 vNormalView,vToEye;
+  // Virtual hands: a skinned mesh whose bones are the headset's own joints.
+  const handMaterial = new T.ShaderMaterial({
+    uniforms:{amount:{value:1}}, transparent:true, depthTest:true, depthWrite:true,
+    vertexShader:`attribute float cuff;varying float vCuff;varying vec3 vNormalView,vToEye;
+    #include <common>
+    #include <skinning_pars_vertex>
     void main(){
-      mat3 m=mat3(instanceMatrix);
-      vec3 n=normal/vec3(dot(m[0],m[0]),dot(m[1],m[1]),dot(m[2],m[2]));
-      vNormalView=normalMatrix*(m*n);
-      vec4 view=modelViewMatrix*instanceMatrix*vec4(position,1.);
-      vToEye=-view.xyz; gl_Position=projectionMatrix*view;
+      #include <beginnormal_vertex>
+      #include <skinbase_vertex>
+      #include <skinnormal_vertex>
+      #include <begin_vertex>
+      #include <skinning_vertex>
+      vec4 view=modelViewMatrix*vec4(transformed,1.);
+      vCuff=cuff; vNormalView=normalMatrix*objectNormal; vToEye=-view.xyz;
+      gl_Position=projectionMatrix*view;
     }`,
-    fragmentShader:`varying vec3 vNormalView,vToEye;
+    fragmentShader:`uniform float amount;varying float vCuff;varying vec3 vNormalView,vToEye;
     void main(){
-      float facing=dot(normalize(vNormalView),normalize(vToEye));
-      gl_FragColor=vec4(0.,0.,0.,smoothstep(.08,.62,facing));
+      vec3 n=normalize(vNormalView);
+      float facing=clamp(dot(n,normalize(vToEye)),0.,1.), top=n.y*.5+.5;
+      vec3 c=mix(vec3(.46,.49,.55),vec3(.80,.80,.80),top*.65+facing*.35);
+      c=mix(c,vec3(1.,.91,.78),pow(1.-facing,2.5)*.75);
+      float a=vCuff*amount; if(a<.01)discard;
+      gl_FragColor=vec4(c,a);
     }`});
-  const jointCounts = {left:0,right:0};
   function jointPose(frame, joint, space) {
     return joint && (frame.getJointPose(joint,space) || frame.getPose(joint,space));
   }
-  const handGeometry = new T.SphereGeometry(1,12,8);
-  const chains = [
-    ['wrist','thumb-metacarpal','thumb-phalanx-proximal','thumb-phalanx-distal','thumb-tip'],
-    ...['index','middle','ring','pinky'].map(f => ['wrist',f+'-finger-metacarpal',
-      f+'-finger-phalanx-proximal',f+'-finger-phalanx-intermediate',
-      f+'-finger-phalanx-distal',f+'-finger-tip'])
-  ];
-  const jointNames = [...new Set(chains.flat())];
-  const modelByHand = new Map();
-  const part = new T.Object3D();
-  const axis = new T.Vector3(), across = new T.Vector3(), normal = new T.Vector3();
-  const orientation = new T.Matrix4();
-  function drawHands(frame,sources) {
-    jointCounts.left = jointCounts.right = 0;
-    for (const [source,mesh] of modelByHand) {
-      if (sources.includes(source)) continue;
-      handOverlay.remove(mesh); mesh.dispose(); modelByHand.delete(source);
-    }
-    for (const source of sources) {
-      let mesh = modelByHand.get(source);
-      if (!mesh) {
-        mesh = new T.InstancedMesh(handGeometry,handMaterial,64);
-        mesh.renderOrder=2000; mesh.layers.enable(1); mesh.layers.enable(2);
-        mesh.frustumCulled = false; mesh.instanceMatrix.setUsage(T.DynamicDrawUsage);
-        modelByHand.set(source,mesh); handOverlay.add(mesh);
-      }
-      let count = 0;
-      const joints = new Map();
-      for (const name of jointNames) {
-        const joint = source.hand.get(name);
-        const pose = jointPose(frame,joint,xr.getReferenceSpace());
-        if (!pose) continue;
-        const point = new T.Vector3().copy(pose.transform.position);
-        const radius = T.MathUtils.clamp(pose.radius || .009,.005,.018)*.94;
-        joints.set(name,{point,radius});
-        part.position.copy(point); part.quaternion.identity(); part.scale.setScalar(radius);
-        part.updateMatrix(); mesh.setMatrixAt(count++,part.matrix);
-      }
-      for (const chain of chains) for (let i=1;i<chain.length;i++) {
-        const a=joints.get(chain[i-1]), b=joints.get(chain[i]);
-        if (!a || !b) continue;
-        axis.subVectors(b.point,a.point);
-        const length = axis.length(), radius = (a.radius+b.radius)*.48;
-        if (length < .0001) continue;
-        part.position.copy(a.point).lerp(b.point,.5);
-        part.quaternion.setFromUnitVectors(up,axis.normalize());
-        part.scale.set(radius,length*.5+radius*.45,radius);
-        part.updateMatrix(); mesh.setMatrixAt(count++,part.matrix);
-      }
-      const wrist=joints.get('wrist'), index=joints.get('index-finger-phalanx-proximal');
-      const pinky=joints.get('pinky-finger-phalanx-proximal');
-      if (wrist && index && pinky) {
-        part.position.copy(index.point).lerp(pinky.point,.5);
-        axis.subVectors(part.position,wrist.point);
-        across.subVectors(index.point,pinky.point);
-        const length=axis.length(), width=across.length();
-        if (length>.015 && width>.012) {
-          axis.normalize(); normal.crossVectors(across,axis).normalize();
-          across.crossVectors(axis,normal).normalize();
-          part.quaternion.setFromRotationMatrix(orientation.makeBasis(across,axis,normal));
-          part.position.lerp(wrist.point,.47);
-          part.scale.set(width*.54,length*.56,width*.2);
-          part.updateMatrix(); mesh.setMatrixAt(count++,part.matrix);
-        }
-      }
-      jointCounts[source.handedness]=joints.size;
-      mesh.count=count; mesh.visible=count>0; mesh.instanceMatrix.needsUpdate=true;
-    }
+  const handMeshes = {};
+  function handMesh(side) {
+    if (handMeshes[side]) return handMeshes[side];
+    const data = HAND_MODELS[side];
+    const bytes = text => Uint8Array.from(atob(text),c => c.charCodeAt(0)).buffer;
+    const geometry = new T.BufferGeometry(), place = new Float32Array(bytes(data.position));
+    const inverse = new Float32Array(bytes(data.inverse));
+    const inverses = data.joints.map((_,i) => new T.Matrix4().fromArray(inverse,i*16));
+    geometry.setAttribute('position',new T.BufferAttribute(place,3));
+    geometry.setAttribute('normal',new T.BufferAttribute(new Int8Array(bytes(data.normal)),4,true));
+    geometry.setAttribute('skinIndex',new T.BufferAttribute(new Uint8Array(bytes(data.skinIndex)),4));
+    geometry.setAttribute('skinWeight',new T.BufferAttribute(new Uint8Array(bytes(data.skinWeight)),4,true));
+    geometry.setIndex(new T.BufferAttribute(new Uint16Array(bytes(data.index)),1));
+    // Let the mesh fade out behind the wrist instead of ending in a cut.
+    const wrist = inverses[data.joints.indexOf('wrist')], cuff = new Float32Array(place.length/3), p = new T.Vector3();
+    for (let i=0;i<cuff.length;i++) cuff[i] = 1-T.MathUtils.smoothstep(p.fromArray(place,i*3).applyMatrix4(wrist).z,-.012,.02);
+    geometry.setAttribute('cuff',new T.BufferAttribute(cuff,1));
+    const bones = data.joints.map(name => { const bone = new T.Bone(); bone.name = name; return bone; });
+    const mesh = new T.SkinnedMesh(geometry,handMaterial);
+    mesh.bind(new T.Skeleton(bones,inverses),new T.Matrix4());
+    mesh.frustumCulled = false; mesh.renderOrder = 2000; mesh.visible = false;
+    handOverlay.add(mesh);
+    return handMeshes[side] = {mesh,bones,seen:-1e9};
   }
+  const one = new T.Vector3(1,1,1);
+  function drawHands(frame,sources,now=0) {
+    for (const source of sources) {
+      const hand = handMesh(source.handedness === 'left' ? 'left' : 'right');
+      const poses = hand.bones.map(bone => jointPose(frame,source.hand.get(bone.name),xr.getReferenceSpace()));
+      if (!poses.every(Boolean)) continue;
+      poses.forEach((pose,i) => hand.bones[i].matrixWorld.compose(
+        part.position.copy(pose.transform.position),part.quaternion.copy(pose.transform.orientation),one));
+      hand.seen = now;
+    }
+    // Hold the last pose through a short tracking gap instead of blinking.
+    for (const hand of Object.values(handMeshes)) hand.mesh.visible = !!frame && now-hand.seen < 180;
+  }
+  const part = new T.Object3D();
 
   // Gameplay runs in authored coordinates. Apply the anchored scale only for drawing,
   // so newly spawned fish, their light sources and animated meshes share it.
@@ -304,9 +278,9 @@
       if (wrist && a && b && middle && tip) {
         const facing = a.clone().sub(wrist).cross(b.clone().sub(wrist)).normalize();
         if (source.handedness === 'left') facing.negate();
-        const open = tip.distanceTo(wrist) > middle.distanceTo(wrist)*1.45;
+        const open = tip.distanceTo(wrist) > middle.distanceTo(wrist)*1.35;
         palm = {center:wrist.clone().lerp(middle,.62), facing, forward:middle.clone().sub(wrist).normalize(),
-          up:facing.y > .72 && open, level:facing.y > .35, grab:false};
+          up:facing.y > .6 && open, level:facing.y > .35, grab:false};
       }
     } else {
       // Controllers: trigger pinches, the grip button holds the plane.
@@ -363,7 +337,7 @@
 
   // Palm up brings a paper plane; a flick, or letting go of it while the hand
   // moves, sends it to her.
-  function updateCarry(samples, now, dt) {
+  function updateCarry(samples, now, dt, head) {
     if (carry) {
       const sample = samples.find(([source]) => source === carry.source)?.[1];
       let launch = false;
@@ -372,21 +346,27 @@
         const at = palm.grab && carry.source.hand ? sample.pinch.clone() : palm.center.clone().addScaledVector(palm.facing,.045);
         if (carry.last && dt > 0) {
           const velocity = palm.center.clone().sub(carry.last).divideScalar((now-carry.lastAt)/1000);
-          if (velocity.length() < 8) { carry.velocity.lerp(velocity,.55); carry.trail.push({t:now, v:carry.velocity.clone()}); }
+          if (velocity.length() < 8) { carry.velocity.lerp(velocity,.7); carry.trail.push({t:now, v:carry.velocity.clone()}); }
         }
         carry.last = palm.center.clone(); carry.lastAt = now;
         carry.trail = carry.trail.filter(k => now-k.t < 260);
         const best = carry.trail.reduce((a,b) => b.v.length() > a.length() ? b.v : a, new T.Vector3());
-        const speed = carry.velocity.length(), settled = now-carry.born > 350;
-        if (settled && carry.grab && !palm.grab) launch = best.length() > .45;
-        else if (settled && !palm.grab) launch = best.length() > 1.05 && speed < best.length()*.72;
+        const speed = carry.velocity.length(), settled = now-carry.born > 140;
+        // Only a swing towards her counts, so it can go the moment it is clear
+        // instead of waiting for the hand to slow down.
+        const target = head.clone().multiplyScalar(roomScale).add(shift).sub(at).normalize();
+        const towards = v => v.length() > 0 && v.dot(target) > v.length()*.4;
+        if (settled && carry.grab && !palm.grab) launch = best.length() > .35 && towards(best);
+        else if (settled && !palm.grab) launch = towards(best) &&
+          (speed > 1.15 && towards(carry.velocity) || best.length() > .7 && speed < best.length()*.9);
+        carry.aimed = towards(best);
         carry.best = best; carry.grab = palm.grab;
         if (palm.level || palm.grab || speed > .5) carry.heldAt = now;
         handPlane.position.copy(at);
         handPlane.lookAt(at.clone().add(palm.forward));
-        handPlane.scale.setScalar(carry.size*T.MathUtils.smoothstep(now-carry.born,0,300));
+        handPlane.scale.setScalar(carry.size*T.MathUtils.smoothstep(now-carry.born,-60,120));
         handPlane.visible = true;
-      } else if (now-carry.lastAt > 120 && carry.best?.length() > 1.05) launch = true;
+      } else if (now-carry.lastAt > 50 && carry.aimed && carry.best?.length() > .6) launch = true;
       if (launch) {
         const best = carry.best.clone();
         if (!paperPlane.start({from:toRoom(handPlane.position), direction:best.normalize(), scale:carry.size/roomScale}))
@@ -403,10 +383,10 @@
       const {state,palm} = sample;
       if (!palm.up || (source.hand && state.down)) { state.palmSince = 0; continue; }
       if (!state.palmSince) state.palmSince = now;
-      if (now-state.palmSince < 350) continue;
+      if (now-state.palmSince < 130) continue;
       if (goldfish.busy) { hint('等她坐回窗下再丢纸飞机',now,1.5); continue; }
       carry = {source, born:now, heldAt:now, lastAt:now, last:null, velocity:new T.Vector3(), trail:[], best:null,
-        grab:palm.grab, size:T.MathUtils.clamp(roomScale,.45,.8)};
+        grab:palm.grab, size:T.MathUtils.clamp(roomScale*.7,.35,.55)};
       return;
     }
   }
@@ -497,7 +477,7 @@
         if (now-bothSince > 900) { bothSince = 0; rePlace(now); }
         else if (now-bothSince > 250) hint('继续捏住，重新调整场景',now,.5);
       } else bothSince = 0;
-      if (phase === 'active') updateCarry(samples,now,dt);
+      if (phase === 'active') updateCarry(samples,now,dt,head);
       for (const [source,sample] of phase === 'active' ? tracked : []) {
         const {state,palm} = sample, carrying = carry?.source === source;
         const tip = toRoom(sample.point), d = roomScale*tip.distanceTo(head);
@@ -542,7 +522,8 @@
     particleMaterial.uniforms.scatter.value = calm ? 0 : 1-arrival;
     veil.material.uniforms.amount.value = 1-T.MathUtils.smoothstep(arrival,.12,.62);
     veil.visible = veil.material.uniforms.amount.value > 0;
-    drawHands(frame,sources.filter(source => source.hand));
+    handMaterial.uniforms.amount.value = T.MathUtils.smoothstep(arrival,.2,.7);
+    drawHands(frame,sources.filter(source => source.hand),now);
     drawHint(now,viewer);
     if (phase === 'active') {
       paperPlane.update(dt);
@@ -647,5 +628,5 @@
       restore(); status.textContent = '无法进入 MR：' + error.message;
     }
   };
-  button.title = 'MR v9 · 指向地面，捏一下放置教室';
+  button.title = 'MR v10 · 指向地面，捏一下放置教室';
 })();

@@ -405,7 +405,7 @@ function createPaperPlane(T,scene,goldfish,roomView){
     if(t<0)return;
     t+=dt;
     if(t<FLY_IN){
-      const u=entry===inPath?smooth(t,0,FLY_IN)*.85+.15*Math.min(1,t/FLY_IN):1-Math.pow(1-t/FLY_IN,1.6);
+      const u=entry===inPath?smooth(t,0,FLY_IN)*.85+.15*Math.min(1,t/FLY_IN):1-Math.pow(1-t/FLY_IN,2.3);
       plane.scale.setScalar(T.MathUtils.lerp(entryScale,1,smooth(t,0,FLY_IN)));
       orient(entry,Math.min(1,u),.25*Math.sin(t*3));
       plane.quaternion.slerp(grabPose.quaternion,smooth(t,FLY_IN-.35,FLY_IN));
