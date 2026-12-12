@@ -297,7 +297,8 @@ render();
 const windEnabled=!matchMedia('(prefers-reduced-motion: reduce)').matches;
 let lastWindFrame=0;
 function windFrame(now){
- if(renderer.xr.isPresenting){requestAnimationFrame(windFrame);return;}
+ // The page's picture is off screen while MR starts: leave the GPU to the headset.
+ if(renderer.xr.isPresenting||document.body.classList.contains('entering-mr')){requestAnimationFrame(windFrame);return;}
  if((goldfish.count || goldfish.age>=0 || paperPlane.active || windEnabled || !matchMedia('(prefers-reduced-motion: reduce)').matches) && !document.hidden && now-lastWindFrame>=65){
    const dt=Math.min(.16,(now-lastWindFrame)/1000);
    goldfish.update(dt);paperPlane.update(dt);

@@ -4,7 +4,8 @@
   if (!navigator.xr) return;
   navigator.xr.isSessionSupported('immersive-ar').then(ok => {
     button.hidden = !ok;
-    if (ok) status.textContent = 'MR v13 · 指向地面捏一下放置 · 双手捏合缩放';
+    if (ok) status.textContent = 'MR v14 · 指向地面捏一下放置 · 双手捏合缩放';
+    if (ok) setTimeout(warmUp,1200);
   }).catch(() => {});
 
   const xr = renderer.xr;
@@ -33,17 +34,11 @@
     fragmentShader:'uniform float amount; void main(){gl_FragColor=vec4(0.,0.,0.,amount);}'
   }));
   fade.frustumCulled=false; fade.renderOrder=900; fade.visible=false; scene.add(fade);
-  // Arrival: the page's dark colour lifts off the visitor's own room while the
-  // motes the page broke into drift back together as the classroom outline.
-  const ARRIVE = 2400;
+  // Arrival: the visitor's own room is there from the first frame, and the motes
+  // the page broke into drift back together in it as the classroom outline.
+  const ARRIVE = 1800;
   const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
   let arriveStart = 0;
-  const veil = new T.Mesh(new T.PlaneGeometry(2,2), new T.ShaderMaterial({
-    uniforms:{amount:{value:0}}, transparent:true, depthTest:false, depthWrite:false,
-    vertexShader:'void main(){gl_Position=vec4(position.xy,0.,1.);}',
-    fragmentShader:'uniform float amount; void main(){gl_FragColor=vec4(.090,.129,.118,amount);}'
-  }));
-  veil.frustumCulled=false; veil.renderOrder=910; veil.visible=false; scene.add(veil);
   const savedBackground = scene.background;
   const savedAlpha = renderer.getClearAlpha();
   let session, base, placedSpace, lastTime = 0, locked = false;
@@ -232,7 +227,7 @@
     }
   }
 
-  for (const node of [label,handPlane,beadGroup,footprint,beam,particles,handOverlay,fade,veil]) helpers.add(node);
+  for (const node of [label,handPlane,beadGroup,footprint,beam,particles,handOverlay,fade]) helpers.add(node);
   footprint.renderOrder=950;
   function hint(text, now, seconds = 4) { hintText = text; hintUntil = now + seconds*1000; }
   function drawHint(now, viewer) {
@@ -598,11 +593,9 @@
     particles.visible = phase !== 'active';
     particleMaterial.uniforms.time.value = now/1000;
     particleMaterial.uniforms.gather.value = reveal.value;
-    particleMaterial.uniforms.alpha.value = .72*(1-reveal.value)*T.MathUtils.smoothstep(arrival,0,.12);
+    particleMaterial.uniforms.alpha.value = .72*(1-reveal.value)*T.MathUtils.smoothstep(arrival,0,.06);
     particleMaterial.uniforms.scatter.value = calm ? 0 : 1-arrival;
-    veil.material.uniforms.amount.value = 1-T.MathUtils.smoothstep(arrival,.12,.62);
-    veil.visible = veil.material.uniforms.amount.value > 0;
-    handMaterial.uniforms.amount.value = T.MathUtils.smoothstep(arrival,.2,.7);
+    handMaterial.uniforms.amount.value = T.MathUtils.smoothstep(arrival,0,.2);
     drawHands(frame,sources.filter(source => source.hand),now);
     drawHint(now,viewer);
     if (phase === 'active') {
@@ -624,7 +617,7 @@
     scene.background = savedBackground; renderer.setClearAlpha(savedAlpha);
     shader.uniforms.mrView.value = 0; goldfish.lookAt = null;
     leavePage.undo(); sceneAudio.setImmersive(false); fishAfter = shortPinches = 0;
-    label.visible = veil.visible = handPlane.visible = footprint.visible = beam.visible = particles.visible = false;
+    label.visible = handPlane.visible = footprint.visible = beam.visible = particles.visible = false;
     scaling = carry = null; bothSince = hintUntil = 0; drawnHint = null; selecting.clear(); selectSeen.clear(); aimTrail = []; turning = null; spin = 0;
     updateBeads([],false); drawHands(null,[]);
     reveal.value = 1; phase = 'placing'; phaseStart = 0;
@@ -635,9 +628,25 @@
     requestAnimationFrame(() => render());
   }
 
-  // Page side: the picture breaks into motes before the headset takes over.
-  // Kept well under the few seconds a click may wait before asking for MR.
-  const LEAVE = 1100;
+  // Work the headset would otherwise wait for in the dark: pair the context with
+  // the device, build the hands and compile every material as MR draws it.
+  let warmed = false;
+  async function warmUp() {
+    if (warmed || session || button.disabled) return;
+    warmed = true;
+    try {
+      handMesh('left'); handMesh('right');
+      if (button.disabled) return;
+      renderer.setRenderTarget(null);
+      await renderer.compileAsync(scene,eye);
+      // Last and not waited for: without a headset attached this may never answer.
+      if (!button.disabled) renderer.getContext().makeXRCompatible?.()?.catch(() => {});
+    } catch (error) { console.warn('MR warm-up skipped:',error.message); }
+  }
+
+  // Page side: the picture breaks into motes, and the headset is asked for while
+  // they are still in the air. They keep drifting until it takes over.
+  const LEAVE = 1500, ASK_AFTER = 180;
   function leavePage() {
     const rect = canvas.getBoundingClientRect(), shot = document.createElement('canvas');
     shot.width = shot.height = 640;
@@ -651,34 +660,33 @@
     for (let y=0;y<N;y++) for (let x=0;x<N;x++) {
       const angle = Math.random()*Math.PI*2, reach = 40+Math.random()*170;
       motes.push({x,y,dx:Math.cos(angle)*reach,dy:Math.sin(angle)*reach*.6-50-Math.random()*130,
-        wait:(1-y/N)*.22+Math.random()*.25});
+        wait:(1-y/N)*.16+Math.random()*.2,stay:Math.random() < .45 ? .5+Math.random()*.5 : 0,own:Math.random()*6.28});
     }
     const start = performance.now();
     return new Promise(done => {
-      let finished = false;
       const draw = () => {
-        if (finished || !veilCanvas.isConnected) return;
-        const t = Math.min(1,(performance.now()-start)/LEAVE);
+        if (!veilCanvas.isConnected || xr.isPresenting) return;
+        const spent = performance.now()-start, t = Math.min(1,spent/LEAVE);
         ctx.clearRect(0,0,veilCanvas.width,veilCanvas.height);
         for (const m of motes) {
-          const k = calm ? t : Math.max(0,Math.min(1,(t-m.wait)/(1-m.wait))), e = calm ? 0 : k*k*(3-2*k);
-          if (k >= 1) continue;
-          const side = (size+.6)*(1-.8*e), inset = (size-side)/2;
-          ctx.globalAlpha = 1-k*k;
+          const k = Math.max(0,Math.min(1,(t-m.wait)/(1-m.wait))), e = calm ? 0 : k*k*(3-2*k);
+          const alpha = Math.max(1-k*k,calm ? 0 : m.stay*(.75+.25*Math.sin(spent/700+m.own)));
+          if (alpha <= 0) continue;
+          const side = (size+.6)*(1-(m.stay ? .62 : .8)*e), inset = (size-side)/2, sway = 14*e*Math.sin(spent/1300+m.own);
+          ctx.globalAlpha = alpha;
           ctx.drawImage(shot,m.x*cell,m.y*cell,cell,cell,
-            rect.left+m.x*size+inset+m.dx*e,rect.top+m.y*size+inset+m.dy*e,side,side);
+            rect.left+m.x*size+inset+m.dx*e+sway,rect.top+m.y*size+inset+m.dy*e+sway*.5,side,side);
         }
         ctx.globalAlpha = 1;
-        if (t < 1) requestAnimationFrame(draw);
+        // Only worth saying when something, such as a permission prompt, holds it up.
+        if (spent > 2500) {
+          ctx.fillStyle = '#a8b1a3'; ctx.font = '16px system-ui,sans-serif'; ctx.textAlign = 'center';
+          ctx.fillText('正在走进教室…',innerWidth/2,innerHeight/2);
+        }
+        requestAnimationFrame(draw);
       };
       draw();
-      // A timer, so a paused page can never hold up the request itself.
-      setTimeout(() => {
-        finished = true; ctx.globalAlpha = 1; ctx.clearRect(0,0,veilCanvas.width,veilCanvas.height);
-        ctx.fillStyle = '#a8b1a3'; ctx.font = '16px system-ui,sans-serif'; ctx.textAlign = 'center';
-        ctx.fillText('正在走进教室…',innerWidth/2,innerHeight/2);
-        done();
-      },LEAVE);
+      setTimeout(done,ASK_AFTER);
     });
   }
   leavePage.undo = () => {
@@ -711,5 +719,5 @@
       restore(); status.textContent = '无法进入 MR：' + error.message;
     }
   };
-  button.title = 'MR v13 · 指向地面，捏一下放置教室';
+  button.title = 'MR v14 · 指向地面，捏一下放置教室';
 })();
