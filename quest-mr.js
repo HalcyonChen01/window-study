@@ -4,7 +4,7 @@
   if (!navigator.xr) return;
   navigator.xr.isSessionSupported('immersive-ar').then(ok => {
     button.hidden = !ok;
-    if (ok) status.textContent = 'MR v12 · 指向地面捏一下放置 · 双手捏合缩放';
+    if (ok) status.textContent = 'MR v13 · 指向地面捏一下放置 · 双手捏合缩放';
   }).catch(() => {});
 
   const xr = renderer.xr;
@@ -75,7 +75,9 @@
     depthTest:false, depthWrite:false, side:T.DoubleSide});
   const frameShape = new T.Shape([[-1,-1],[1,-1],[1,1],[-1,1]].map(([x,y]) => new T.Vector2(x,y)));
   frameShape.holes.push(new T.Path([[-.965,-.965],[-.965,.965],[.965,.965],[.965,-.965]].map(([x,y]) => new T.Vector2(x,y))));
-  const footprint = new T.Mesh(new T.ShapeGeometry(frameShape).rotateX(-Math.PI/2).translate(0,.012,0),
+  // A small pointer on the open side shows which way the room faces.
+  const frontShape = new T.Shape([[-.11,-1.05],[.11,-1.05],[0,-1.19]].map(([x,y]) => new T.Vector2(x,y)));
+  const footprint = new T.Mesh(new T.ShapeGeometry([frameShape,frontShape]).rotateX(-Math.PI/2).translate(0,.012,0),
     aimMaterial(0xffd599,.85));
   footprint.visible = false; scene.add(footprint);
   const ARC = 28;
@@ -357,13 +359,20 @@
 
   const aimPoint = new T.Vector3();
   let aimTrail = [];
+  // The room turns towards the visitor, plus whatever turn they gave it by hand.
+  let facing = 0, spin = 0, turning = null;
+  const wrap = angle => Math.atan2(Math.sin(angle),Math.cos(angle));
   function setPlacement(viewer) {
-    const p = viewer.transform.position;
-    placementRotation.setFromAxisAngle(up, Math.atan2(p.x-aimPoint.x, p.z-aimPoint.z));
+    const p = viewer?.transform.position;
+    if (p) facing = Math.atan2(p.x-aimPoint.x, p.z-aimPoint.z);
+    placementRotation.setFromAxisAngle(up, facing+spin);
     placementOrigin.copy(aimPoint).sub(pivot.clone().applyQuaternion(placementRotation));
     placedSpace = base.getOffsetReferenceSpace(new XRRigidTransform(placementOrigin, placementRotation));
     candidate = true;
   }
+  // Hands are sampled in the placed space, which turns with the room: measure in the fixed one.
+  const toBase = point => point.clone().applyQuaternion(drawnRotation).add(drawnOrigin);
+  const turnText = () => { const d = Math.round(wrap(spin)*180/Math.PI); return d ? (d > 0 ? '向右 ' : '向左 ')+Math.abs(d)+'°' : '正对你'; };
 
   function clearActions() { for (const state of hands.values()) state.action = null; }
   function rePlace(now) {
@@ -443,7 +452,7 @@
 
   let bothSince = 0;
   // How long a pinch must last to make a goldfish, and when the next may start.
-  const FISH_HOLD = 600;
+  const FISH_HOLD = 220;
   let fishAfter = 0, shortPinches = 0;
   function frame(now, frame) {
     if (!frame || !base) return;
@@ -480,11 +489,18 @@
     if (phase === 'placing') {
       if (pinched.length >= 2) {
         const distance = pinched[0][1].pinch.distanceTo(pinched[1][1].pinch);
-        if (!scaling && distance > .06) scaling = {distance, scale:roomScale};
+        const across = toBase(pinched[1][1].pinch).sub(toBase(pinched[0][1].pinch)), heading = Math.atan2(across.x,across.z);
+        if (!scaling && distance > .06) scaling = {distance, scale:roomScale, heading, spin};
         if (scaling) {
           roomScale = T.MathUtils.clamp(scaling.scale*distance/scaling.distance,.15,1.3);
           shift.copy(pivot).multiplyScalar(1-roomScale);
           scaleMatrix.makeScale(roomScale,roomScale,roomScale).setPosition(shift);
+          // Turning both hands like a wheel turns the room; ignore it when they are stacked.
+          if (Math.hypot(across.x,across.z) > .06) {
+            scaling.turn = (scaling.turn||0)+wrap(heading-(scaling.last ?? heading)); scaling.last = heading;
+            const turn = Math.sign(scaling.turn)*Math.max(0,Math.abs(scaling.turn)-.07);
+            spin = wrap(scaling.spin+turn); setPlacement(null);
+          }
         }
       } else if (!pinched.length) scaling = null;
       // Follow the hand held up to point; a pinch freezes the spot it chose.
@@ -503,7 +519,16 @@
           // Closing the fingers tips the hand: go back to just before the pinch.
           else if (aimTrail.length) aimPoint.copy(aimTrail[0].p);
           active = source; setPlacement(baseViewer);
+          const right = new T.Vector3(1,0,0).applyQuaternion(baseViewer.transform.orientation).setY(0).normalize();
+          turning = {source, from:toBase(sample.pinch), right, spin};
         }
+        // Still pinching: moving the hand sideways turns the room where it stands.
+        if (sample.state.action === 'place' && sample.state.down && turning?.source === source) {
+          const moved = toBase(sample.pinch).sub(turning.from).dot(turning.right);
+          spin = wrap(turning.spin+Math.sign(moved)*Math.max(0,Math.abs(moved)-.025)*8); setPlacement(null);
+        }
+        const stick = source.gamepad?.axes?.[2] || 0;
+        if (!source.hand && !locked && Math.abs(stick) > .25) { spin = wrap(spin+stick*dt*1.8); setPlacement(null); }
         if (sample.released && sample.state.action === 'place') {
           sample.state.action = null; locked = true; phase = 'revealing'; phaseStart = now; sceneAudio.cue('place');
         }
@@ -516,8 +541,9 @@
         }
         if (ready) drawAim(aim,held);
       }
-      if (arrival === 1) hint(!tracked.length ? '请举起双手，或拿起手柄' : scaling ? '缩放 '+Math.round(roomScale*100)+'%'
-        : controller ? '指向地面，光圈就是落点\n扣一下扳机放置 · 双扳机缩放' : '手指向地面，光圈就是落点\n捏一下放置 · 双手捏合缩放',now,1);
+      if (arrival === 1) hint(!tracked.length ? '请举起双手，或拿起手柄' : scaling ? '缩放 '+Math.round(roomScale*100)+'% · '+turnText()
+        : tracked.some(([,sample]) => sample.state.action === 'place') ? '左右移动手旋转 · '+turnText()+'\n松开放置'
+        : controller ? '指向地面，推摇杆左右旋转\n扣一下扳机放置 · 双扳机缩放' : '手指向地面，捏住左右移动可旋转\n松开放置 · 双手捏合缩放和旋转',now,1);
     } else if (phase === 'active') {
       // Holding both pinches reopens placement.
       if (pinched.length >= 2 && !carry) {
@@ -532,21 +558,23 @@
         if (d < nearestDistance) { nearest = tip; nearestDistance = d; }
         if (!state.down && !carrying && now > state.quietUntil) goldfish.touchFish(tip);
         // A pinch made palm-up belongs to the plane or to Quest's own menu.
-        // A fish takes a deliberate, steady pinch: hold until the bead is full.
-        if (sample.pressed && pinched.length === 1 && !carrying && now > fishAfter && !(source.hand && palm?.level)) {
-          state.action = 'fish'; state.pinchedAt = now; state.pinchedFrom = sample.pinch.clone();
+        // A short, settled pinch makes a fish; it appears as soon as the bead is full.
+        if (sample.pressed && pinched.length === 1 && !carrying && !(source.hand && palm?.up)) {
+          state.action = 'fish'; state.pinchedAt = now;
         }
-        if (state.action === 'fish' && now-state.pinchedAt < FISH_HOLD && sample.pinch.distanceTo(state.pinchedFrom) > .1) state.action = null;
-        if (sample.released && state.action === 'fish') {
+        if (state.action === 'fish' && state.down && now-state.pinchedAt >= FISH_HOLD && now > fishAfter) {
           state.action = null;
-          if (now-state.pinchedAt < FISH_HOLD) { if (shortPinches++ < 2) hint('多捏一会儿，光点变大再松开',now,2); }
-          else if (goldfish.count >= 6) hint('金鱼已经够多了',now,2);
+          if (goldfish.count >= 8) hint('金鱼已经够多了',now,2);
           else {
-            goldfish.releaseFish(toRoom(sample.pinch)); fishAfter = now+1200;
+            goldfish.releaseFish(toRoom(sample.pinch)); fishAfter = now+500;
             // Do not pop the new fish with the hand that just made it.
             state.quietUntil = now+2600;
             if (!goldfish.busy && goldfish.count < 5) hint('再放 '+(5-goldfish.count)+' 条，她会起身',now,1.8);
           }
+        }
+        if (sample.released && state.action === 'fish') {
+          state.action = null;
+          if (shortPinches++ < 2) hint('捏住稍停一下，金鱼就会出现',now,2);
         }
       }
     }
@@ -556,8 +584,8 @@
       reveal.value = progress*progress*(3-2*progress);
       if (progress >= 1) {
         phase = 'active'; clearActions(); bothSince = 0;
-        hint(controller ? '按住扳机片刻再松开，放出金鱼 · 按住侧键拿纸飞机，丢给她\n双扳机按住不放可重新调整'
-          : '捏住片刻再松开，放出金鱼 · 掌心朝上托出纸飞机，丢给她\n双手捏住不放可重新调整',now,9);
+        hint(controller ? '按住扳机稍停，放出金鱼 · 按住侧键拿纸飞机，丢给她\n双扳机按住不放可重新调整'
+          : '捏住稍停，放出金鱼 · 掌心朝上托出纸飞机，丢给她\n双手捏住不放可重新调整',now,9);
       }
     } else if (phase === 'clearing') {
       reveal.value = Math.max(0,1-(now-phaseStart)/400);
@@ -597,7 +625,7 @@
     shader.uniforms.mrView.value = 0; goldfish.lookAt = null;
     leavePage.undo(); sceneAudio.setImmersive(false); fishAfter = shortPinches = 0;
     label.visible = veil.visible = handPlane.visible = footprint.visible = beam.visible = particles.visible = false;
-    scaling = carry = null; bothSince = hintUntil = 0; drawnHint = null; selecting.clear(); selectSeen.clear(); aimTrail = [];
+    scaling = carry = null; bothSince = hintUntil = 0; drawnHint = null; selecting.clear(); selectSeen.clear(); aimTrail = []; turning = null; spin = 0;
     updateBeads([],false); drawHands(null,[]);
     reveal.value = 1; phase = 'placing'; phaseStart = 0;
     session = base = placedSpace = null;
@@ -683,5 +711,5 @@
       restore(); status.textContent = '无法进入 MR：' + error.message;
     }
   };
-  button.title = 'MR v12 · 指向地面，捏一下放置教室';
+  button.title = 'MR v13 · 指向地面，捏一下放置教室';
 })();
