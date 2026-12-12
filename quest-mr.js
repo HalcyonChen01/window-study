@@ -4,7 +4,7 @@
   if (!navigator.xr) return;
   navigator.xr.isSessionSupported('immersive-ar').then(ok => {
     button.hidden = !ok;
-    if (ok) status.textContent = 'MR v8 · 指向地面捏一下放置 · 双手捏合缩放';
+    if (ok) status.textContent = 'MR v9 · 指向地面捏一下放置 · 双手捏合缩放';
   }).catch(() => {});
 
   const xr = renderer.xr;
@@ -35,6 +35,17 @@
     fragmentShader:'uniform float amount; void main(){gl_FragColor=vec4(0.,0.,0.,amount);}'
   }));
   fade.frustumCulled=false; fade.renderOrder=900; fade.visible=false; scene.add(fade);
+  // Arrival: the page's dark colour lifts off the visitor's own room while the
+  // motes the page broke into drift back together as the classroom outline.
+  const ARRIVE = 2400;
+  const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let arriveStart = 0;
+  const veil = new T.Mesh(new T.PlaneGeometry(2,2), new T.ShaderMaterial({
+    uniforms:{amount:{value:0}}, transparent:true, depthTest:false, depthWrite:false,
+    vertexShader:'void main(){gl_Position=vec4(position.xy,0.,1.);}',
+    fragmentShader:'uniform float amount; void main(){gl_FragColor=vec4(.090,.129,.118,amount);}'
+  }));
+  veil.frustumCulled=false; veil.renderOrder=910; veil.visible=false; scene.add(veil);
   const savedBackground = scene.background;
   const savedAlpha = renderer.getClearAlpha();
   let session, base, placedSpace, lastTime = 0, locked = false;
@@ -84,13 +95,18 @@
   particleGeometry.setAttribute('position',new T.BufferAttribute(positions,3));
   particleGeometry.setAttribute('color',new T.BufferAttribute(tints,3));
   const particleMaterial=new T.ShaderMaterial({
-    uniforms:{time:{value:0},gather:{value:0},alpha:{value:.72}},
-    vertexShader:`uniform float time,gather;attribute vec3 color;varying vec3 tint;
+    uniforms:{time:{value:0},gather:{value:0},scatter:{value:0},alpha:{value:.72}},
+    vertexShader:`uniform float time,gather,scatter;attribute vec3 color;varying vec3 tint;
     void main(){
       tint=color;
       float seed=dot(position,vec3(17.13,41.7,93.1));
       vec3 jitter=vec3(sin(seed+time*.5),cos(seed*1.3+time*.4),sin(seed*.7+time*.6));
       vec3 p=position+jitter*.035*(1.-gather);
+      // Each mote sets off at its own moment and curls in from around the visitor.
+      float own=fract(sin(seed)*43758.5453), far=clamp(scatter*1.5-own*.5,0.,1.);
+      far=far*far*(3.-2.*far);
+      float turn=own*6.2832+far*1.6;
+      p+=vec3(cos(turn)*(1.2+own*2.2),.3+fract(own*7.3)*1.7,sin(turn)*(1.2+own*2.2))*far;
       vec4 view=modelViewMatrix*vec4(p,1.);
       gl_Position=projectionMatrix*view;
       gl_PointSize=clamp(8./max(.5,-view.z),1.5,5.);
@@ -110,9 +126,23 @@
   scene.add(handOverlay);
   // Punch a hand-shaped hole in the room so the headset's own view of the
   // visitor's real hands shows through. Depth keeps it behind nearer objects.
-  const handMaterial = new T.MeshBasicMaterial({color:0x000000, transparent:true, opacity:0,
-    blending:T.CustomBlending, blendSrc:T.ZeroFactor, blendDst:T.ZeroFactor,
-    blendSrcAlpha:T.ZeroFactor, blendDstAlpha:T.ZeroFactor, depthTest:true, depthWrite:false});
+  // The cut fades out towards each outline, so the room meets the skin softly.
+  const handMaterial = new T.ShaderMaterial({transparent:true, depthTest:true, depthWrite:false,
+    blending:T.CustomBlending, blendSrc:T.ZeroFactor, blendDst:T.OneMinusSrcAlphaFactor,
+    blendSrcAlpha:T.ZeroFactor, blendDstAlpha:T.OneMinusSrcAlphaFactor,
+    vertexShader:`varying vec3 vNormalView,vToEye;
+    void main(){
+      mat3 m=mat3(instanceMatrix);
+      vec3 n=normal/vec3(dot(m[0],m[0]),dot(m[1],m[1]),dot(m[2],m[2]));
+      vNormalView=normalMatrix*(m*n);
+      vec4 view=modelViewMatrix*instanceMatrix*vec4(position,1.);
+      vToEye=-view.xyz; gl_Position=projectionMatrix*view;
+    }`,
+    fragmentShader:`varying vec3 vNormalView,vToEye;
+    void main(){
+      float facing=dot(normalize(vNormalView),normalize(vToEye));
+      gl_FragColor=vec4(0.,0.,0.,smoothstep(.08,.62,facing));
+    }`});
   const jointCounts = {left:0,right:0};
   function jointPose(frame, joint, space) {
     return joint && (frame.getJointPose(joint,space) || frame.getPose(joint,space));
@@ -150,7 +180,7 @@
         const pose = jointPose(frame,joint,xr.getReferenceSpace());
         if (!pose) continue;
         const point = new T.Vector3().copy(pose.transform.position);
-        const radius = T.MathUtils.clamp(pose.radius || .009,.006,.022)*1.12;
+        const radius = T.MathUtils.clamp(pose.radius || .009,.005,.018)*.94;
         joints.set(name,{point,radius});
         part.position.copy(point); part.quaternion.identity(); part.scale.setScalar(radius);
         part.updateMatrix(); mesh.setMatrixAt(count++,part.matrix);
@@ -159,11 +189,11 @@
         const a=joints.get(chain[i-1]), b=joints.get(chain[i]);
         if (!a || !b) continue;
         axis.subVectors(b.point,a.point);
-        const length = axis.length(), radius = (a.radius+b.radius)*.52;
+        const length = axis.length(), radius = (a.radius+b.radius)*.48;
         if (length < .0001) continue;
         part.position.copy(a.point).lerp(b.point,.5);
         part.quaternion.setFromUnitVectors(up,axis.normalize());
-        part.scale.set(radius,length*.5+radius*.65,radius);
+        part.scale.set(radius,length*.5+radius*.45,radius);
         part.updateMatrix(); mesh.setMatrixAt(count++,part.matrix);
       }
       const wrist=joints.get('wrist'), index=joints.get('index-finger-phalanx-proximal');
@@ -178,7 +208,7 @@
           across.crossVectors(axis,normal).normalize();
           part.quaternion.setFromRotationMatrix(orientation.makeBasis(across,axis,normal));
           part.position.lerp(wrist.point,.47);
-          part.scale.set(width*.62,length*.62,width*.24);
+          part.scale.set(width*.54,length*.56,width*.2);
           part.updateMatrix(); mesh.setMatrixAt(count++,part.matrix);
         }
       }
@@ -222,7 +252,7 @@
     }
   }
 
-  for (const node of [label,handPlane,beadGroup,footprint,beam,particles,handOverlay,fade]) helpers.add(node);
+  for (const node of [label,handPlane,beadGroup,footprint,beam,particles,handOverlay,fade,veil]) helpers.add(node);
   footprint.material.transparent=true; footprint.material.depthTest=false;
   footprint.renderOrder=950;
   function hint(text, now, seconds = 4) { hintText = text; hintUntil = now + seconds*1000; }
@@ -405,7 +435,9 @@
       if (forward.lengthSq() < .01) forward.set(0,0,-1);
       aimPoint.copy(baseViewer.transform.position).addScaledVector(forward.normalize(),1.6).setY(0);
       setPlacement(baseViewer); xr.setReferenceSpace(placedSpace);
+      arriveStart = now;
     }
+    const arrival = T.MathUtils.clamp((now-arriveStart)/ARRIVE,0,1);
     const sources = Array.from(session.inputSources).filter(source =>
       source.hand || (source.targetRayMode === 'tracked-pointer' && source.gamepad));
     for (const source of hands.keys()) if (!sources.includes(source)) hands.delete(source);
@@ -433,7 +465,7 @@
         }
       } else if (!pinched.length) scaling = null;
       for (const [source,sample] of tracked) {
-        if (sample.pressed && pinched.length === 1) { sample.state.action = 'place'; active = source; }
+        if (sample.pressed && pinched.length === 1 && arrival === 1) { sample.state.action = 'place'; active = source; }
         if (sample.released && sample.state.action === 'place') {
           sample.state.action = null; locked = true; phase = 'revealing'; phaseStart = now;
         }
@@ -456,7 +488,7 @@
           break;
         }
       }
-      hint(!tracked.length ? '请举起双手，或拿起手柄' : scaling ? '缩放 '+Math.round(roomScale*100)+'%'
+      if (arrival === 1) hint(!tracked.length ? '请举起双手，或拿起手柄' : scaling ? '缩放 '+Math.round(roomScale*100)+'%'
         : controller ? '指向地面，扣一下扳机放置\n同时按住双扳机缩放' : '指向地面，捏一下放置\n双手捏合缩放',now,1);
     } else if (phase === 'active') {
       // Holding both pinches reopens placement.
@@ -500,12 +532,16 @@
     } else reveal.value = phase === 'active' ? 1 : 0;
 
     updateBeads(samples,phase === 'active');
-    footprint.visible = phase === 'placing' || phase === 'clearing';
+    footprint.visible = (phase === 'placing' && arrival === 1) || phase === 'clearing';
+    beam.visible = beam.visible && arrival === 1;
     footprint.position.set(pivot.x,0,pivot.z);
     particles.visible = phase !== 'active';
     particleMaterial.uniforms.time.value = now/1000;
     particleMaterial.uniforms.gather.value = reveal.value;
-    particleMaterial.uniforms.alpha.value = .72*(1-reveal.value);
+    particleMaterial.uniforms.alpha.value = .72*(1-reveal.value)*T.MathUtils.smoothstep(arrival,0,.12);
+    particleMaterial.uniforms.scatter.value = calm ? 0 : 1-arrival;
+    veil.material.uniforms.amount.value = 1-T.MathUtils.smoothstep(arrival,.12,.62);
+    veil.visible = veil.material.uniforms.amount.value > 0;
     drawHands(frame,sources.filter(source => source.hand));
     drawHint(now,viewer);
     if (phase === 'active') {
@@ -526,7 +562,8 @@
     renderer.setAnimationLoop(null); xr.setReferenceSpace(null); xr.enabled = false;
     scene.background = savedBackground; renderer.setClearAlpha(savedAlpha);
     shader.uniforms.mrView.value = 0; goldfish.lookAt = null;
-    label.visible = handPlane.visible = footprint.visible = beam.visible = particles.visible = false;
+    leavePage.undo();
+    label.visible = veil.visible = handPlane.visible = footprint.visible = beam.visible = particles.visible = false;
     scaling = carry = null; bothSince = hintUntil = 0; drawnHint = null; selecting.clear();
     updateBeads([],false); drawHands(null,[]);
     reveal.value = 1; phase = 'placing'; phaseStart = 0;
@@ -537,9 +574,61 @@
     requestAnimationFrame(() => render());
   }
 
+  // Page side: the picture breaks into motes before the headset takes over.
+  // Kept well under the few seconds a click may wait before asking for MR.
+  const LEAVE = 1100;
+  function leavePage() {
+    const rect = canvas.getBoundingClientRect(), shot = document.createElement('canvas');
+    shot.width = shot.height = 640;
+    render(); shot.getContext('2d').drawImage(canvas,0,0,640,640);
+    const veilCanvas = document.createElement('canvas'), ctx = veilCanvas.getContext('2d');
+    veilCanvas.id = 'mr-leaving'; veilCanvas.setAttribute('aria-hidden','true');
+    veilCanvas.width = innerWidth; veilCanvas.height = innerHeight;
+    document.body.append(veilCanvas); document.body.classList.add('entering-mr');
+    ctx.imageSmoothingEnabled = false;
+    const N = 48, cell = 640/N, size = rect.width/N, motes = [];
+    for (let y=0;y<N;y++) for (let x=0;x<N;x++) {
+      const angle = Math.random()*Math.PI*2, reach = 40+Math.random()*170;
+      motes.push({x,y,dx:Math.cos(angle)*reach,dy:Math.sin(angle)*reach*.6-50-Math.random()*130,
+        wait:(1-y/N)*.22+Math.random()*.25});
+    }
+    const start = performance.now();
+    return new Promise(done => {
+      let finished = false;
+      const draw = () => {
+        if (finished || !veilCanvas.isConnected) return;
+        const t = Math.min(1,(performance.now()-start)/LEAVE);
+        ctx.clearRect(0,0,veilCanvas.width,veilCanvas.height);
+        for (const m of motes) {
+          const k = calm ? t : Math.max(0,Math.min(1,(t-m.wait)/(1-m.wait))), e = calm ? 0 : k*k*(3-2*k);
+          if (k >= 1) continue;
+          const side = (size+.6)*(1-.8*e), inset = (size-side)/2;
+          ctx.globalAlpha = 1-k*k;
+          ctx.drawImage(shot,m.x*cell,m.y*cell,cell,cell,
+            rect.left+m.x*size+inset+m.dx*e,rect.top+m.y*size+inset+m.dy*e,side,side);
+        }
+        ctx.globalAlpha = 1;
+        if (t < 1) requestAnimationFrame(draw);
+      };
+      draw();
+      // A timer, so a paused page can never hold up the request itself.
+      setTimeout(() => {
+        finished = true; ctx.globalAlpha = 1; ctx.clearRect(0,0,veilCanvas.width,veilCanvas.height);
+        ctx.fillStyle = '#a8b1a3'; ctx.font = '16px system-ui,sans-serif'; ctx.textAlign = 'center';
+        ctx.fillText('正在走进教室…',innerWidth/2,innerHeight/2);
+        done();
+      },LEAVE);
+    });
+  }
+  leavePage.undo = () => {
+    document.querySelector('#mr-leaving')?.remove();
+    document.body.classList.remove('entering-mr');
+  };
+
   button.onclick = async () => {
     button.disabled = true;
     try {
+      await leavePage();
       session = await navigator.xr.requestSession('immersive-ar', {
         requiredFeatures: ['local-floor'], optionalFeatures: ['hand-tracking']
       });
@@ -558,5 +647,5 @@
       restore(); status.textContent = '无法进入 MR：' + error.message;
     }
   };
-  button.title = 'MR v8 · 指向地面，捏一下放置教室';
+  button.title = 'MR v9 · 指向地面，捏一下放置教室';
 })();

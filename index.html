@@ -30,6 +30,10 @@ input{width:136px;margin:0;accent-color:#d5c590;cursor:pointer}
  .views{width:100%}
  .views button{flex:1}
 }
+main>*{transition:opacity .6s}
+.entering-mr main>*{opacity:0;pointer-events:none}
+.entering-mr main>canvas{transition:none}
+#mr-leaving{position:fixed;inset:0;width:100%;height:100%;aspect-ratio:auto;pointer-events:none}
 </style>
 <main>
  <header><h1>窗下</h1><small>放学后 · 场景习作</small></header>
@@ -52,22 +56,22 @@ input{width:136px;margin:0;accent-color:#d5c590;cursor:pointer}
  <audio id="bg-music" preload="auto" loop hidden></audio>
  <audio id="memory-voices" src="assets/audio/children-memory.mp3" preload="auto" loop hidden></audio>
 </main>
-<script src="three.min.js?v=8"></script>
-<script src="character-data.js?v=8"></script>
-<script src="character.js?v=8"></script>
-<script src="posed-assets.js?v=8"></script>
-<script src="wind-garden.js?v=8"></script>
-<script src="room-assets.js?v=8"></script>
-<script src="classroom-bake.js?v=8"></script>
-<script src="decode-bake.js?v=8"></script>
-<script src="rig-data.js?v=8"></script>
-<script src="pose-rig.js?v=8"></script>
-<script src="actor-timeline.js?v=8" onerror="void 0"></script>
-<script src="scene-audio.js?v=8"></script>
-<script src="goldfish.js?v=8"></script>
-<script src="paper-plane-motion.js?v=8"></script>
-<script src="paper-plane-timeline.js?v=8" onerror="void 0"></script>
-<script src="paper-plane.js?v=8"></script>
-<script src="scene.js?v=8"></script>
-<script src="quest-mr.js?v=8"></script>
+<script src="three.min.js?v=9"></script>
+<script src="character-data.js?v=9"></script>
+<script src="character.js?v=9"></script>
+<script src="posed-assets.js?v=9"></script>
+<script src="wind-garden.js?v=9"></script>
+<script src="room-assets.js?v=9"></script>
+<script src="classroom-bake.js?v=9"></script>
+<script src="decode-bake.js?v=9"></script>
+<script src="rig-data.js?v=9"></script>
+<script src="pose-rig.js?v=9"></script>
+<script src="actor-timeline.js?v=9" onerror="void 0"></script>
+<script src="scene-audio.js?v=9"></script>
+<script src="goldfish.js?v=9"></script>
+<script src="paper-plane-motion.js?v=9"></script>
+<script src="paper-plane-timeline.js?v=9" onerror="void 0"></script>
+<script src="paper-plane.js?v=9"></script>
+<script src="scene.js?v=9"></script>
+<script src="quest-mr.js?v=9"></script>
 </html>
