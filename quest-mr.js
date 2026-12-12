@@ -4,14 +4,12 @@
   if (!navigator.xr) return;
   navigator.xr.isSessionSupported('immersive-ar').then(ok => {
     button.hidden = !ok;
-    if (ok) status.textContent = 'MR v10 · 指向地面捏一下放置 · 双手捏合缩放';
+    if (ok) status.textContent = 'MR v11 · 指向地面捏一下放置 · 双手捏合缩放';
   }).catch(() => {});
 
   const xr = renderer.xr;
   const eye = new T.PerspectiveCamera(70, 1, .035, 20);
   const up = new T.Vector3(0, 1, 0);
-  const floor = new T.Plane(up, 0);
-  const ray = new T.Raycaster();
   const seat = figure.position;
   const placementRotation = new T.Quaternion();
   const placementOrigin = new T.Vector3();
@@ -71,16 +69,22 @@
   const beadMaterial = new T.MeshBasicMaterial({color:0xffc58a, transparent:true, opacity:.7, depthWrite:false});
   const beadGroup = new T.Group(); scene.add(beadGroup);
 
-  const footprint = new T.LineLoop(new T.BufferGeometry().setFromPoints([
-    new T.Vector3(-1, .025, -1), new T.Vector3(1, .025, -1),
-    new T.Vector3(1, .025, 1), new T.Vector3(-1, .025, 1)
-  ]), new T.LineBasicMaterial({color: 0xffd599}));
+  // Headsets draw plain lines one pixel wide, so everything used for aiming is
+  // real geometry: a floor frame, an arc from the hand and a landing ring.
+  const aimMaterial = (color,opacity) => new T.MeshBasicMaterial({color, opacity, transparent:true,
+    depthTest:false, depthWrite:false, side:T.DoubleSide});
+  const frameShape = new T.Shape([[-1,-1],[1,-1],[1,1],[-1,1]].map(([x,y]) => new T.Vector2(x,y)));
+  frameShape.holes.push(new T.Path([[-.965,-.965],[-.965,.965],[.965,.965],[.965,-.965]].map(([x,y]) => new T.Vector2(x,y))));
+  const footprint = new T.Mesh(new T.ShapeGeometry(frameShape).rotateX(-Math.PI/2).translate(0,.012,0),
+    aimMaterial(0xffd599,.85));
   footprint.visible = false; scene.add(footprint);
-  const beam = new T.Line(new T.BufferGeometry().setFromPoints([
-    new T.Vector3(), new T.Vector3()
-  ]), new T.LineBasicMaterial({color: 0xffd599, depthTest: false}));
-  beam.visible = false; beam.renderOrder = 1000; scene.add(beam);
-
+  const ARC = 28;
+  const beam = new T.Group(), arc = new T.InstancedMesh(new T.CylinderGeometry(1,1,1,8,1,true),aimMaterial(0xffd599,.95),ARC);
+  const ring = new T.Mesh(new T.RingGeometry(.085,.115,40).rotateX(-Math.PI/2),aimMaterial(0xffe9c8,1));
+  const core = new T.Mesh(new T.CircleGeometry(.03,24).rotateX(-Math.PI/2),aimMaterial(0xffe9c8,1));
+  arc.instanceMatrix.setUsage(T.DynamicDrawUsage); arc.frustumCulled = false;
+  arc.renderOrder = ring.renderOrder = core.renderOrder = 1000;
+  beam.add(arc,ring,core); beam.visible = false; scene.add(beam);
 
   // A sparse sample of the existing surface splats retains the authored silhouette.
   const centers=cloud.geometry.getAttribute('center'), colors=cloud.geometry.getAttribute('tint');
@@ -227,7 +231,6 @@
   }
 
   for (const node of [label,handPlane,beadGroup,footprint,beam,particles,handOverlay,fade,veil]) helpers.add(node);
-  footprint.material.transparent=true; footprint.material.depthTest=false;
   footprint.renderOrder=950;
   function hint(text, now, seconds = 4) { hintText = text; hintUntil = now + seconds*1000; }
   function drawHint(now, viewer) {
@@ -254,7 +257,8 @@
   // Quest reports pinches itself through select events; the joint distance
   // covers the moments when one of the two signals is missing.
   const selecting = new Set();
-  const onSelectStart = event => selecting.add(event.inputSource);
+  const selectSeen = new Set();
+  const onSelectStart = event => { selecting.add(event.inputSource); selectSeen.add(event.inputSource.handedness); };
   const onSelectEnd = event => selecting.delete(event.inputSource);
   const LOST = 280;
 
@@ -270,8 +274,12 @@
       if (index && thumb) {
         const distance = index.distanceTo(thumb);
         point = index; pinch = index.clone().lerp(thumb,.5);
-        wantDown = selecting.has(source) || distance < .022;
-        wantUp = !selecting.has(source) && distance > .032;
+        // A resting hand often has thumb and finger close together. Once the
+        // headset has reported a pinch for this hand, only its word counts.
+        const told = selectSeen.has(source.handedness);
+        wantDown = selecting.has(source) || (!told && distance < .015);
+        wantUp = !selecting.has(source) && (told || distance > .032);
+        state.closed = distance < (state.closed ? .035 : .022);
       }
       const wrist = at('wrist'), a = at('index-finger-phalanx-proximal'), b = at('pinky-finger-phalanx-proximal');
       const middle = at('middle-finger-phalanx-proximal'), tip = at('middle-finger-tip');
@@ -302,24 +310,53 @@
     state.seen = now;
     if (wantUp) { state.down = false; state.armed = true; }
     else if (wantDown && state.armed) state.down = true;
-    if (palm && source.hand) palm.grab = state.down;
+    if (palm && source.hand) palm.grab = state.closed;
     return {state, point, pinch, palm, pressed:!wasDown && state.down, released:wasDown && !state.down};
   }
 
-  function pointer(source, frame, space) {
-    const pose = frame.getPose(source.targetRaySpace, space);
-    if (!pose) return false;
-    ray.ray.origin.copy(pose.transform.position);
-    ray.ray.direction.set(0, 0, -1).applyQuaternion(pose.transform.orientation);
-    return true;
+  // A thrown arc, as for teleporting: it lands on the floor whichever way the
+  // hand points, so aiming never drops out.
+  const THROW = 5.5, FALL = 4.9;
+  function aimFrom(source, frame, viewer) {
+    const origin = new T.Vector3(), direction = new T.Vector3(0,0,-1);
+    const pose = frame.getPose(source.targetRaySpace,base);
+    if (pose) { origin.copy(pose.transform.position); direction.applyQuaternion(pose.transform.orientation); }
+    else {
+      // No pointing pose for this hand: aim from the shoulder through the knuckles.
+      const knuckle = source.hand && jointPose(frame,source.hand.get('index-finger-phalanx-proximal'),base);
+      if (!knuckle) return null;
+      origin.copy(knuckle.transform.position);
+      const shoulder = new T.Vector3(source.handedness === 'left' ? -.17 : .17,-.22,0)
+        .applyAxisAngle(up,new T.Euler().setFromQuaternion(new T.Quaternion().copy(viewer.transform.orientation),'YXZ').y)
+        .add(viewer.transform.position);
+      direction.copy(origin).sub(shoulder).normalize();
+    }
+    if (origin.y < .05) return null;
+    const rise = direction.y*THROW, time = (rise+Math.sqrt(rise*rise+4*FALL*origin.y))/(2*FALL);
+    const at = t => new T.Vector3(origin.x+direction.x*THROW*t, origin.y+rise*t-FALL*t*t, origin.z+direction.z*THROW*t);
+    const gaze = new T.Vector3(0,0,-1).applyQuaternion(viewer.transform.orientation);
+    return {at, time, hit:at(time).setY(0), score:direction.dot(gaze)*.25+origin.y};
+  }
+  const drawnOrigin = new T.Vector3(), drawnRotation = new T.Quaternion();
+  const toDrawn = point => point.sub(drawnOrigin).applyQuaternion(drawnRotation.clone().invert());
+  function drawAim(aim, held) {
+    const points = [], slip = aimPoint.clone().sub(aim.hit);
+    for (let i=0;i<=ARC;i++) points.push(toDrawn(aim.at(aim.time*i/ARC).addScaledVector(slip,i/ARC)));
+    for (let i=0;i<ARC;i++) {
+      part.position.copy(points[i]).lerp(points[i+1],.5);
+      const step = points[i+1].clone().sub(points[i]), length = step.length(), size = held ? .0065 : .0045;
+      part.quaternion.setFromUnitVectors(up,step.normalize());
+      part.scale.set(size,length*1.02,size); part.updateMatrix(); arc.setMatrixAt(i,part.matrix);
+    }
+    arc.instanceMatrix.needsUpdate = true;
+    ring.position.copy(toDrawn(aimPoint.clone())).setY(.02); core.position.copy(ring.position);
+    ring.scale.setScalar(held ? .7 : 1);
+    arc.material.color.set(held ? 0xffffff : 0xffd599);
+    beam.visible = true;
   }
 
   const aimPoint = new T.Vector3();
-  function floorHit(frame, source) {
-    if (!pointer(source, frame, base) || ray.ray.direction.y > -.08) return null;
-    const hit = ray.ray.intersectPlane(floor, new T.Vector3());
-    return hit && hit.distanceTo(ray.ray.origin) <= 5 ? hit : null;
-  }
+  let aimTrail = [];
   function setPlacement(viewer) {
     const p = viewer.transform.position;
     placementRotation.setFromAxisAngle(up, Math.atan2(p.x-aimPoint.x, p.z-aimPoint.z));
@@ -381,7 +418,7 @@
     for (const [source,sample] of samples) {
       if (!sample?.palm) continue;
       const {state,palm} = sample;
-      if (!palm.up || (source.hand && state.down)) { state.palmSince = 0; continue; }
+      if (!palm.up || (source.hand && state.closed)) { state.palmSince = 0; continue; }
       if (!state.palmSince) state.palmSince = now;
       if (now-state.palmSince < 130) continue;
       if (goldfish.busy) { hint('等她坐回窗下再丢纸飞机',now,1.5); continue; }
@@ -417,11 +454,12 @@
       setPlacement(baseViewer); xr.setReferenceSpace(placedSpace);
       arriveStart = now;
     }
-    const arrival = T.MathUtils.clamp((now-arriveStart)/ARRIVE,0,1);
+    const arrival = T.MathUtils.clamp((now-arriveStart)/ARRIVE,0,1), ready = arrival > .55;
     const sources = Array.from(session.inputSources).filter(source =>
       source.hand || (source.targetRayMode === 'tracked-pointer' && source.gamepad));
     for (const source of hands.keys()) if (!sources.includes(source)) hands.delete(source);
     // Everything this frame is measured in the space it will be drawn in.
+    drawnOrigin.copy(placementOrigin); drawnRotation.copy(placementRotation);
     const space = xr.getReferenceSpace(), viewer = frame.getViewerPose(space) || baseViewer;
     const samples = sources.map(source => [source, handState(source,frame,space,now)]);
     const tracked = samples.filter(([,sample]) => sample);
@@ -444,32 +482,37 @@
           scaleMatrix.makeScale(roomScale,roomScale,roomScale).setPosition(shift);
         }
       } else if (!pinched.length) scaling = null;
+      // Follow the hand held up to point; a pinch freezes the spot it chose.
+      const aims = new Map();
+      for (const [source] of tracked) { const aim = aimFrom(source,frame,baseViewer); if (aim) aims.set(source,aim); }
+      const score = source => aims.get(source).score+(source === active ? .12 : 0);
+      const holding = tracked.some(([,sample]) => sample.state.action === 'place');
+      if (!locked && !holding && !scaling) {
+        const free = tracked.filter(([source,sample]) => aims.has(source) && !sample.state.down).map(([source]) => source);
+        if (free.length && (!aims.has(active) || !hands.get(active)?.down)) active = free.sort((a,b) => score(b)-score(a))[0];
+      }
       for (const [source,sample] of tracked) {
-        if (sample.pressed && pinched.length === 1 && arrival === 1) { sample.state.action = 'place'; active = source; }
+        if (sample.pressed && pinched.length === 1 && ready) {
+          sample.state.action = 'place';
+          if (source !== active && aims.has(source)) { aimPoint.copy(aims.get(source).hit); aimTrail = []; }
+          // Closing the fingers tips the hand: go back to just before the pinch.
+          else if (aimTrail.length) aimPoint.copy(aimTrail[0].p);
+          active = source; setPlacement(baseViewer);
+        }
         if (sample.released && sample.state.action === 'place') {
           sample.state.action = null; locked = true; phase = 'revealing'; phaseStart = now;
         }
       }
-      // Follow whichever hand points at the floor; hold still during a pinch.
-      if (!locked && !pinched.length) {
-        const order = sources.slice().sort((a,b) => (b === active)-(a === active) || (b.handedness === 'right')-(a.handedness === 'right'));
-        for (const source of order) {
-          const hit = floorHit(frame,source);
-          if (!hit) continue;
-          active = source;
-          aimPoint.lerp(hit,1-Math.exp(-14*dt)); setPlacement(baseViewer);
-          if (pointer(source,frame,space)) {
-            const positions = beam.geometry.attributes.position, end = ray.ray.at(hit.distanceTo(
-              new T.Vector3().copy(frame.getPose(source.targetRaySpace,base).transform.position)),new T.Vector3());
-            positions.setXYZ(0,ray.ray.origin.x,ray.ray.origin.y,ray.ray.origin.z);
-            positions.setXYZ(1,end.x,end.y,end.z); positions.needsUpdate = true;
-            beam.visible = true; beam.frustumCulled = false;
-          }
-          break;
+      const aim = aims.get(active), held = hands.get(active)?.action === 'place';
+      if (aim && !locked && !scaling) {
+        if (!hands.get(active).down) {
+          aimPoint.lerp(aim.hit,1-Math.exp(-16*dt)); setPlacement(baseViewer);
+          aimTrail.push({t:now,p:aimPoint.clone()}); aimTrail = aimTrail.filter(k => now-k.t < 110);
         }
+        if (ready) drawAim(aim,held);
       }
       if (arrival === 1) hint(!tracked.length ? '请举起双手，或拿起手柄' : scaling ? '缩放 '+Math.round(roomScale*100)+'%'
-        : controller ? '指向地面，扣一下扳机放置\n同时按住双扳机缩放' : '指向地面，捏一下放置\n双手捏合缩放',now,1);
+        : controller ? '指向地面，光圈就是落点\n扣一下扳机放置 · 双扳机缩放' : '手指向地面，光圈就是落点\n捏一下放置 · 双手捏合缩放',now,1);
     } else if (phase === 'active') {
       // Holding both pinches reopens placement.
       if (pinched.length >= 2 && !carry) {
@@ -512,8 +555,7 @@
     } else reveal.value = phase === 'active' ? 1 : 0;
 
     updateBeads(samples,phase === 'active');
-    footprint.visible = (phase === 'placing' && arrival === 1) || phase === 'clearing';
-    beam.visible = beam.visible && arrival === 1;
+    footprint.visible = (phase === 'placing' && ready) || phase === 'clearing';
     footprint.position.set(pivot.x,0,pivot.z);
     particles.visible = phase !== 'active';
     particleMaterial.uniforms.time.value = now/1000;
@@ -545,7 +587,7 @@
     shader.uniforms.mrView.value = 0; goldfish.lookAt = null;
     leavePage.undo();
     label.visible = veil.visible = handPlane.visible = footprint.visible = beam.visible = particles.visible = false;
-    scaling = carry = null; bothSince = hintUntil = 0; drawnHint = null; selecting.clear();
+    scaling = carry = null; bothSince = hintUntil = 0; drawnHint = null; selecting.clear(); selectSeen.clear(); aimTrail = [];
     updateBeads([],false); drawHands(null,[]);
     reveal.value = 1; phase = 'placing'; phaseStart = 0;
     session = base = placedSpace = null;
@@ -628,5 +670,5 @@
       restore(); status.textContent = '无法进入 MR：' + error.message;
     }
   };
-  button.title = 'MR v10 · 指向地面，捏一下放置教室';
+  button.title = 'MR v11 · 指向地面，捏一下放置教室';
 })();
