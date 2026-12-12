@@ -369,7 +369,7 @@ function createGoldfishEvent(T,scene,camera,canvas,figure,data){
    }
    const pop=(time-(burst.userData.start??-10))/.52;
    burst.visible=pop<1;membrane.visible=false;
-   if(burst.visible){burst.quaternion.copy(camera.quaternion);shards.forEach((arc,i)=>{
+   if(burst.visible){burst.quaternion.copy((renderer.xr.isPresenting?renderer.xr.getCamera():camera).quaternion);shards.forEach((arc,i)=>{
      const a=i*Math.PI/3;arc.rotation.z=a;arc.scale.setScalar(.09+.11*pop);
      arc.position.set(.14*pop*Math.cos(a),.14*pop*Math.sin(a),0);arc.material.opacity=1-pop;
    });}

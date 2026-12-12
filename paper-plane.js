@@ -5,7 +5,21 @@
 
 // Her clip, in pose-editor key format (rig space). The left arm keeps the
 // hug the whole time; the right arm reaches, lifts, winds up and throws.
-function createPaperPlane(T,scene,goldfish){
+function createPaperPlane(T,scene,goldfish,roomView){
+  // Alpha .5 marks remembered pixels for the page's warm palette. MR has no
+  // palette pass and reads alpha as passthrough, so there the surface stays
+  // opaque and is graded to the same warm colours directly.
+  const memoryOutput=` if(mrView>.5){
+   // Follow the page's warm palette by brightness, keeping some of the own hue.
+   vec3 own=clamp(gl_FragColor.rgb,0.,1.);float l=dot(own,vec3(.30,.59,.11));
+   vec3 warm=mix(vec3(.188,.137,.149),vec3(.396,.216,.169),smoothstep(.08,.24,l));
+   warm=mix(warm,vec3(.651,.325,.180),smoothstep(.24,.40,l));
+   warm=mix(warm,vec3(.890,.506,.243),smoothstep(.40,.56,l));
+   warm=mix(warm,vec3(1.,.718,.486),smoothstep(.56,.74,l));
+   warm=mix(warm,vec3(1.,.925,.843),smoothstep(.74,.95,l));
+   gl_FragColor.rgb=mix(own,warm,.72);
+ }
+ gl_FragColor.a=mix(.5,1.,mrView);`;
   const button=document.querySelector('#plane'),status=document.querySelector('#status');
   const V=(x,y,z)=>new T.Vector3(x,y,z),smooth=T.MathUtils.smoothstep;
   const clip=paperPlaneClip();
@@ -63,6 +77,14 @@ function createPaperPlane(T,scene,goldfish){
   // Drifting in from the open side of the room, settling beside her.
   const inPath=new T.CatmullRomCurve3([V(-2.6,2.7,1.6),V(-1.5,2.15,1.05),V(-.55,1.55,.55),V(.05,1.05,-.15),
     V(-.25,.55,-.70),landing.clone().add(V(.10,.16,.12)),landing.clone()]);
+  // In MR the visitor throws it instead: along the throw, then gliding down to her.
+  let entry=inPath,entryScale=1;
+  function thrownPath({from,direction}){
+    const dir=direction.clone();dir.y=T.MathUtils.clamp(dir.y,.05,.5);dir.normalize();
+    const ahead=from.clone().addScaledVector(dir,.35*from.distanceTo(landing));
+    return new T.CatmullRomCurve3([from.clone(),ahead,ahead.clone().lerp(landing,.55).add(V(0,.22,0)),
+      landing.clone().add(V(.10,.16,.12)),landing.clone()]);
+  }
   // Thrown: a loop drawn over the room. Down past her side, round the open
   // front, up along the board, back across the windows and out over the
   // top-left of the window wall.
@@ -90,9 +112,9 @@ function createPaperPlane(T,scene,goldfish){
     const k=color+'/'+emissive+JSON.stringify(extra)+whole+chalkboard;if(mats.has(k))return mats.get(k);
     const m=new T.MeshStandardMaterial(Object.assign({color,emissive,roughness:.85,side:T.DoubleSide},extra));
     m.onBeforeCompile=s=>{
-      s.uniforms.trail=reveal.trail;s.uniforms.revealRadius=reveal.radius;s.uniforms.wholeReveal=wholeReveal;
-      s.vertexShader='varying vec3 vMemoryPos;\n'+s.vertexShader.replace('#include <project_vertex>','#include <project_vertex>\n vMemoryPos=(modelMatrix*vec4(transformed,1.)).xyz;');
-      s.fragmentShader='varying vec3 vMemoryPos;uniform vec4 trail['+MAX+'];uniform float revealRadius;uniform float wholeReveal;\n'+
+      s.uniforms.trail=reveal.trail;s.uniforms.revealRadius=reveal.radius;s.uniforms.wholeReveal=wholeReveal;s.uniforms.mrView=roomView.mr;s.uniforms.roomInverse=roomView.inverse;
+      s.vertexShader='varying vec3 vMemoryPos;uniform mat4 roomInverse;\n'+s.vertexShader.replace('#include <project_vertex>','#include <project_vertex>\n vMemoryPos=(roomInverse*modelMatrix*vec4(transformed,1.)).xyz;');
+      s.fragmentShader='varying vec3 vMemoryPos;uniform vec4 trail['+MAX+'];uniform float revealRadius;uniform float wholeReveal;uniform float mrView;\n'+
         'float bayer4(vec2 p){ivec2 i=ivec2(mod(p,4.));int k=i.x+i.y*4;'+
         'float t[16];t[0]=0.;t[1]=8.;t[2]=2.;t[3]=10.;t[4]=12.;t[5]=4.;t[6]=14.;t[7]=6.;t[8]=3.;t[9]=11.;t[10]=1.;t[11]=9.;t[12]=15.;t[13]=7.;t[14]=13.;t[15]=5.;'+
         'for(int j=0;j<16;j++)if(j==k)return (t[j]+.5)/16.;return .5;}\n'+
@@ -108,7 +130,7 @@ function createPaperPlane(T,scene,goldfish){
  outgoingLight=outgoingLight*vec3(1.25,.86,.72)+diffuseColor.rgb*vec3(.095,.032,.014);
  outgoingLight+=diffuseColor.rgb*vec3(1.,.43,.13)*goldEdge;
  #include <opaque_fragment>`)
-        .replace('#include <dithering_fragment>','#include <dithering_fragment>\n gl_FragColor.a='+(chalkboard?'1.':'.5')+';');
+        .replace('#include <dithering_fragment>','#include <dithering_fragment>\n'+(chalkboard?' gl_FragColor.a=1.;':memoryOutput));
     };
     // Three caches programs by the callback's source text; tell whole-reveal ones apart.
     m.customProgramCacheKey=()=>'memory'+(whole?'-whole':'')+(chalkboard?'-chalkboard':'');
@@ -215,7 +237,7 @@ function createPaperPlane(T,scene,goldfish){
   const petalShape=new T.Shape();petalShape.moveTo(0,-.032);petalShape.quadraticCurveTo(.028,-.004,.004,.030);petalShape.lineTo(-.004,.024);petalShape.quadraticCurveTo(-.028,-.004,0,-.032);
   const petalGeo=new T.ShapeGeometry(petalShape,3);
   const petalMat=c=>{const m=new T.MeshBasicMaterial({color:c,side:T.DoubleSide});
-    m.onBeforeCompile=s=>{s.fragmentShader=s.fragmentShader.replace('#include <dithering_fragment>','#include <dithering_fragment>\n gl_FragColor.a=.5;');};return m;};
+    m.onBeforeCompile=s=>{s.uniforms.mrView=roomView.mr;s.fragmentShader='uniform float mrView;\n'+s.fragmentShader.replace('#include <dithering_fragment>','#include <dithering_fragment>\n'+memoryOutput);};return m;};
   const petalMats=[petalMat(0xffd0d4),petalMat(0xf6a8b2),petalMat(0xfff0ea)];
   const petals=Array.from({length:150},(_,i)=>{const m=new T.Mesh(petalGeo,petalMats[i%3]);m.visible=false;scene.add(m);
     return {m,age:0,life:0,v:V(0,0,0),spin:V(0,0,0),phase:0};});
@@ -245,7 +267,7 @@ function createPaperPlane(T,scene,goldfish){
   // growing, opening and swaying need no extra meshes.
   const garden=new T.Group();garden.visible=false;scene.add(garden);
   const plantMat=new T.MeshBasicMaterial({vertexColors:true,side:T.DoubleSide});
-  plantMat.onBeforeCompile=s=>{s.fragmentShader=s.fragmentShader.replace('#include <dithering_fragment>','#include <dithering_fragment>\n gl_FragColor.a=.5;');};
+  plantMat.onBeforeCompile=s=>{s.uniforms.mrView=roomView.mr;s.fragmentShader='uniform float mrView;\n'+s.fragmentShader.replace('#include <dithering_fragment>','#include <dithering_fragment>\n'+memoryOutput);};
   const col=h=>new T.Color(h),UP=V(0,1,0),SUN=V(-.25,.85,.45).normalize();
   const G=(a,b)=>a+(b-a)*rnd();
   function Plant(){
@@ -368,13 +390,14 @@ function createPaperPlane(T,scene,goldfish){
   const memoryLight=new T.PointLight(0xffb06d,0,2.2,2);
   memoryLight.position.set(-.35,1.05,-.90);scene.add(memoryLight);
   const born=new Float32Array(MAX);
-  function start(){
+  function start(thrown=null){
     if(t>=0||goldfish.busy)return false;
     if(!goldfish.play(clip,()=>{}))return false;
+    entry=thrown?thrownPath(thrown):inPath;entryScale=thrown?.scale||1;plane.scale.setScalar(entryScale);
     t=0;trailCount=0;nextTrail=0;released=false;boardBorn=-1;wholeReveal.value=0;memoryLight.intensity=0;flowers.forEach(f=>{f.g=0;f.wait=0;f.root.scale.setScalar(1e-3);});garden.visible=true;trail.forEach(p=>p.set(0,-99,0,0));
     goldfish.hold=true;plane.visible=true;room.visible=true;
     sceneAudio.setMemory(0);
-    status.textContent='一只纸飞机从窗外飘了进来';button.setAttribute('aria-pressed','true');
+    status.textContent=thrown?'纸飞机朝她飞去':'一只纸飞机从窗外飘了进来';button.setAttribute('aria-pressed','true');
     return true;
   }
   button.onclick=()=>start();
@@ -382,8 +405,9 @@ function createPaperPlane(T,scene,goldfish){
     if(t<0)return;
     t+=dt;
     if(t<FLY_IN){
-      const u=smooth(t,0,FLY_IN)*.85+.15*Math.min(1,t/FLY_IN);
-      orient(inPath,Math.min(1,u),.25*Math.sin(t*3));
+      const u=entry===inPath?smooth(t,0,FLY_IN)*.85+.15*Math.min(1,t/FLY_IN):1-Math.pow(1-t/FLY_IN,1.6);
+      plane.scale.setScalar(T.MathUtils.lerp(entryScale,1,smooth(t,0,FLY_IN)));
+      orient(entry,Math.min(1,u),.25*Math.sin(t*3));
       plane.quaternion.slerp(grabPose.quaternion,smooth(t,FLY_IN-.35,FLY_IN));
       plane.position.y+=.03*Math.sin(t*4)*(1-t/FLY_IN);
     }else if(t<GRAB){
@@ -433,5 +457,5 @@ function createPaperPlane(T,scene,goldfish){
       button.setAttribute('aria-pressed','false');status.textContent='教室又回到了现在的样子';
     }
   }
-  return {start,update,get active(){return t>=0}};
+  return {start,update,model:plane,get active(){return t>=0}};
 }

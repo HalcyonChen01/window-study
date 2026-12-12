@@ -9,7 +9,10 @@ const vec=(x,y,z)=>new T.Vector3(x,y,z);
 const {vegetation,figure}=buildClassroom(T,geometry);
 const elapsed={value:0};
 const goldfish=createGoldfishEvent(T,scene,camera,canvas,figure,characterData);
-const paperPlane=createPaperPlane(T,scene,goldfish);
+// MR draws the room scaled around an anchor. Shaders that work in authored room
+// coordinates undo that scale with this matrix (identity on the web page).
+const roomView={inverse:{value:new T.Matrix4()},mr:{value:0}};
+const paperPlane=createPaperPlane(T,scene,goldfish,roomView);
 const poseShader=`
  uniform float elapsed;
  uniform float attention,turn,gazePitch;
@@ -47,9 +50,9 @@ function applyActorPose(s,pivots){
 goldfish.action.material.onBeforeCompile=s=>applyActorPose(s,{value:goldfish.movingPivots});
 scene.attach(vegetation);
 const {quad}=decodeBakedSurfels(T,window.classroomBake);
-const shader=new T.ShaderMaterial({uniforms:{mrView:{value:0},lampPosition:goldfish.uniforms.lampPosition,lampPower:goldfish.uniforms.lampPower,sunDir:{value:vec(-.5,.9,-.4)}},vertexShader:`
+const shader=new T.ShaderMaterial({uniforms:{mrView:roomView.mr,roomInverse:roomView.inverse,lampPosition:goldfish.uniforms.lampPosition,lampPower:goldfish.uniforms.lampPower,sunDir:{value:vec(-.5,.9,-.4)}},vertexShader:`
  uniform vec3 lampPosition[8];uniform float lampPower[8];
- uniform float mrView; attribute float actor;
+ uniform float mrView;uniform mat4 roomInverse; attribute float actor;
  attribute vec3 center,axis,tint,occlusion;attribute float radius;uniform vec3 sunDir;
  varying vec2 coord;varying vec3 shade;varying float face;
  void main(){
@@ -66,7 +69,8 @@ const shader=new T.ShaderMaterial({uniforms:{mrView:{value:0},lampPosition:goldf
  float bars=smoothstep(.045,.16,abs(fract((windowX+.17)/.87+.5)-.5));
  float mask=opening*bars*smoothstep(-1.10,-.90,windowX)*(1.-smoothstep(1.46,1.62,windowX));
  mask=max(mask,.91*smoothstep(1.52,2.07,center.y));
- face=dot(n,normalize(cameraPosition-center));float facing=max(0.,face);
+ vec3 viewer=(roomInverse*vec4(cameraPosition,1.)).xyz;
+ face=dot(n,normalize(viewer-center));float facing=max(0.,face);
  vec3 ambient=mix(vec3(.25,.29,.40),vec3(.48,.57,.78),n.y*.5+.5);
  float visibility=mix(occlusion.y,occlusion.z,clamp((sunDir.x+1.38)/2.76,0.,1.));
  float direct=diffuse*mix(.05,1.,mask)*mix(.22,1.,visibility);
@@ -114,8 +118,8 @@ const layers=new T.InstancedMesh(new T.PlaneGeometry(3.25,2.2),new T.ShaderMater
 for(let i=0;i<layers.count;i++)layers.setMatrixAt(i,new T.Matrix4().makeTranslation(0,1.11,-1.58+i*.064));
 scene.add(layers);
 const litFloor=new T.Mesh(new T.PlaneGeometry(3.15,2.38),new T.ShaderMaterial({
- uniforms:{lightSlope},transparent:true,depthWrite:false,blending:T.AdditiveBlending,
- vertexShader:`varying vec3 world;void main(){world=(modelMatrix*vec4(position,1.)).xyz;gl_Position=projectionMatrix*viewMatrix*vec4(world,1.);}`,
+ uniforms:{lightSlope,roomInverse:roomView.inverse},transparent:true,depthWrite:false,blending:T.AdditiveBlending,
+ vertexShader:`uniform mat4 roomInverse;varying vec3 world;void main(){vec4 placed=modelMatrix*vec4(position,1.);world=(roomInverse*placed).xyz;gl_Position=projectionMatrix*viewMatrix*placed;}`,
  fragmentShader:`varying vec3 world;${windowLight}void main(){gl_FragColor=vec4(1.,.51,.36,.32*shaft(world));}`
 }));
 litFloor.rotation.x=-Math.PI/2;litFloor.position.set(0,.021,-.10);scene.add(litFloor);

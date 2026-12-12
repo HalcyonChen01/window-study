@@ -4,7 +4,7 @@
   if (!navigator.xr) return;
   navigator.xr.isSessionSupported('immersive-ar').then(ok => {
     button.hidden = !ok;
-    if (ok) status.textContent = 'MR v6 · 指向地面选位 · 双手捏合缩放 · 点击确认';
+    if (ok) status.textContent = 'MR v8 · 指向地面捏一下放置 · 双手捏合缩放';
   }).catch(() => {});
 
   const xr = renderer.xr;
@@ -18,7 +18,7 @@
   const hands = new Map();
   const helpers = new Set();
   let roomScale = .70;
-  let scaling = null, suppressPlacement = false;
+  let scaling = null;
   const pivot = new T.Vector3(seat.x,0,seat.z+.8);
   const shift = pivot.clone().multiplyScalar(1-roomScale);
   const scaleMatrix = new T.Matrix4().makeScale(roomScale,roomScale,roomScale).setPosition(shift);
@@ -38,38 +38,27 @@
   const savedBackground = scene.background;
   const savedAlpha = renderer.getClearAlpha();
   let session, base, placedSpace, lastTime = 0, locked = false;
-  let fishSelected = false;
-  let candidate = false, active = null, lastMessage = '', noticeUntil = 0;
+  let candidate = false, active = null;
 
-  const ui = new T.Group();
+  // Short hints stand by the room and fade; nothing is fixed to the view.
+  let hintText = '', hintUntil = 0, drawnHint = null;
   const labelCanvas = document.createElement('canvas');
-  labelCanvas.width = 1024; labelCanvas.height = 160;
+  labelCanvas.width = 1024; labelCanvas.height = 192;
   const labelTexture = new T.CanvasTexture(labelCanvas);
-  const label = new T.Mesh(new T.PlaneGeometry(.30, .042),
-    new T.MeshBasicMaterial({map: labelTexture, transparent: true, depthTest: false}));
-  ui.add(label);
-  const menu = new T.Mesh(new T.PlaneGeometry(.125, .045),
-    new T.MeshBasicMaterial({color: 0xffffff, transparent:true, depthTest:false, depthWrite:false}));
-  menu.position.set(.072, -.065, .002); ui.add(menu);
-  const exit = new T.Mesh(menu.geometry, menu.material.clone());
-  exit.position.set(.072, -.12, .002); ui.add(exit);
-  const fishTool = new T.Mesh(menu.geometry, menu.material.clone());
-  fishTool.position.set(-.072, -.065, .002); ui.add(fishTool);
-  const confirm = new T.Mesh(menu.geometry,menu.material.clone());
-  confirm.position.set(-.072,-.065,.002);ui.add(confirm);
-  const buttons = [confirm,fishTool,menu,exit];
-  for (const [mesh, text] of [[confirm,'确认放置'],[fishTool,'金鱼'],[menu, '调整场景'], [exit, '退出 MR']]) {
-    const canvas = document.createElement('canvas');
-    canvas.width = 512; canvas.height = 160;
-    const ctx = canvas.getContext('2d');
-    ctx.fillStyle = '#253139'; ctx.fillRect(0, 0, 512, 160);
-    ctx.fillStyle = '#ffe4bd'; ctx.font = '54px sans-serif';
-    ctx.textAlign = 'center'; ctx.fillText(text, 256, 101);
-    mesh.material.map = new T.CanvasTexture(canvas); mesh.material.needsUpdate = true;
-    mesh.renderOrder = 1001;
-  }
-  label.renderOrder = 1001;
-  ui.visible = false; scene.add(ui);
+  const label = new T.Mesh(new T.PlaneGeometry(.64, .12),
+    new T.MeshBasicMaterial({map:labelTexture, transparent:true, depthTest:false, depthWrite:false}));
+  label.renderOrder = 1100; label.visible = false; scene.add(label);
+
+  // The plane she is about to be thrown, resting on the visitor's palm.
+  const handPlane = paperPlane.model.clone();
+  handPlane.children.forEach(glow => { glow.visible = false; });
+  handPlane.visible = false; handPlane.frustumCulled = false; scene.add(handPlane);
+  let carry = null;
+  // A soft bead marks where a pinch will let a goldfish go.
+  const beads = new Map();
+  const beadGeometry = new T.SphereGeometry(1,20,14);
+  const beadMaterial = new T.MeshBasicMaterial({color:0xffc58a, transparent:true, opacity:.7, depthWrite:false});
+  const beadGroup = new T.Group(); scene.add(beadGroup);
 
   const footprint = new T.LineLoop(new T.BufferGeometry().setFromPoints([
     new T.Vector3(-1, .025, -1), new T.Vector3(1, .025, -1),
@@ -119,8 +108,11 @@
   const handOverlay = new T.Group();
   handOverlay.renderOrder=2000;
   scene.add(handOverlay);
-  const handMaterial = new T.MeshMatcapMaterial({color:0xffdbb6, transparent:true,
-    opacity:1, depthTest:false, depthWrite:false});
+  // Punch a hand-shaped hole in the room so the headset's own view of the
+  // visitor's real hands shows through. Depth keeps it behind nearer objects.
+  const handMaterial = new T.MeshBasicMaterial({color:0x000000, transparent:true, opacity:0,
+    blending:T.CustomBlending, blendSrc:T.ZeroFactor, blendDst:T.ZeroFactor,
+    blendSrcAlpha:T.ZeroFactor, blendDstAlpha:T.ZeroFactor, depthTest:true, depthWrite:false});
   const jointCounts = {left:0,right:0};
   function jointPose(frame, joint, space) {
     return joint && (frame.getJointPose(joint,space) || frame.getPose(joint,space));
@@ -158,7 +150,7 @@
         const pose = jointPose(frame,joint,xr.getReferenceSpace());
         if (!pose) continue;
         const point = new T.Vector3().copy(pose.transform.position);
-        const radius = T.MathUtils.clamp(pose.radius || .009,.006,.022);
+        const radius = T.MathUtils.clamp(pose.radius || .009,.006,.022)*1.12;
         joints.set(name,{point,radius});
         part.position.copy(point); part.quaternion.identity(); part.scale.setScalar(radius);
         part.updateMatrix(); mesh.setMatrixAt(count++,part.matrix);
@@ -199,7 +191,10 @@
   // so newly spawned fish, their light sources and animated meshes share it.
   const savedMatrices = new WeakMap();
   function renderRoom() {
-    const nodes = scene.children.filter(n=>!helpers.has(n) || n===particles || n===footprint);
+    // Sun and sky only have a direction, which the room scale must not bend.
+    const nodes = scene.children.filter(n=>!n.isDirectionalLight && !n.isHemisphereLight &&
+      (!helpers.has(n) || n===particles || n===footprint));
+    roomView.inverse.value.copy(scaleMatrix).invert();
     for (const node of nodes) {
       if (node.matrixAutoUpdate) node.updateMatrix();
       let saved=savedMatrices.get(node);
@@ -207,51 +202,104 @@
       saved.matrix.copy(node.matrix); saved.auto=node.matrixAutoUpdate; saved.visible=node.visible;
       node.matrixAutoUpdate=false;
       node.matrix.premultiply(scaleMatrix); node.matrixWorldNeedsUpdate=true;
+      // Keep lamp reach and brightness the same relative to the scaled room.
+      if (node.isPointLight) {
+        saved.intensity=node.intensity; saved.distance=node.distance;
+        node.intensity*=roomScale*roomScale; node.distance*=roomScale;
+      }
       if (phase==='placing' && node!==particles && node!==footprint) node.visible=false;
     }
     fade.visible=candidate && reveal.value<1;
     try { renderer.render(scene,eye); }
     finally {
-      fade.visible=false;
+      fade.visible=false; roomView.inverse.value.identity();
       for (const node of nodes) {
         const saved=savedMatrices.get(node);
         node.matrix.copy(saved.matrix); node.matrixAutoUpdate=saved.auto; node.visible=saved.visible;
+        if (node.isPointLight) { node.intensity=saved.intensity; node.distance=saved.distance; }
         node.updateMatrixWorld(true);
       }
     }
   }
 
-  for (const node of [ui,footprint,beam,particles,handOverlay,fade]) helpers.add(node);
+  for (const node of [label,handPlane,beadGroup,footprint,beam,particles,handOverlay,fade]) helpers.add(node);
   footprint.material.transparent=true; footprint.material.depthTest=false;
-  footprint.renderOrder=950; ui.renderOrder=1100;
-  function message(text) {
-
-    if (text === lastMessage) return;
-    lastMessage = text; status.textContent = text;
-    const ctx = labelCanvas.getContext('2d');
-    ctx.clearRect(0, 0, 1024, 160);
-    ctx.fillStyle = 'rgba(23,33,30,.50)'; ctx.fillRect(0, 0, 1024, 160);
-    ctx.fillStyle = '#ffe4ba'; ctx.font = '38px sans-serif'; ctx.textAlign = 'center';
-    ctx.fillText(text, 512, 95, 990);
-    labelTexture.needsUpdate = true;
+  footprint.renderOrder=950;
+  function hint(text, now, seconds = 4) { hintText = text; hintUntil = now + seconds*1000; }
+  function drawHint(now, viewer) {
+    const left = (hintUntil-now)/1000;
+    label.visible = left > 0 && !!hintText;
+    if (!label.visible) return;
+    label.material.opacity = Math.min(1,left/.6);
+    if (hintText !== drawnHint) {
+      drawnHint = hintText; status.textContent = hintText.replace('\n',' · ');
+      const ctx = labelCanvas.getContext('2d'), lines = hintText.split('\n');
+      ctx.clearRect(0,0,1024,192);
+      ctx.fillStyle = '#ffe4ba'; ctx.strokeStyle = 'rgba(23,33,30,.85)'; ctx.lineWidth = 9; ctx.lineJoin = 'round';
+      ctx.font = '50px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      lines.forEach((line,i) => { const y = 96+(i-(lines.length-1)/2)*72;
+        ctx.strokeText(line,512,y,1000); ctx.fillText(line,512,y,1000); });
+      labelTexture.needsUpdate = true;
+    }
+    // Above the footprint while placing, above the room afterwards.
+    if (phase === 'placing' || phase === 'clearing') label.position.set(pivot.x,.55,pivot.z);
+    else label.position.set(pivot.x,Math.min(2.25*roomScale+.12,1.85),pivot.z-.8*roomScale);
+    label.lookAt(viewer.transform.position.x,viewer.transform.position.y,viewer.transform.position.z);
   }
 
-  function handState(source, frame, space) {
+  // Quest reports pinches itself through select events; the joint distance
+  // covers the moments when one of the two signals is missing.
+  const selecting = new Set();
+  const onSelectStart = event => selecting.add(event.inputSource);
+  const onSelectEnd = event => selecting.delete(event.inputSource);
+  const LOST = 280;
+
+  function handState(source, frame, space, now) {
     let state = hands.get(source);
-    if (!state) { state = {down: false, armed: false, action: null}; hands.set(source, state); }
-    const index = jointPose(frame,source.hand.get('index-finger-tip'), space);
-    const thumb = jointPose(frame,source.hand.get('thumb-tip'), space);
-    if (!index || !thumb) {
-      state.down = false; state.armed = false; state.action = null;
+    if (!state) { state = {down:false, armed:false, action:null, seen:now, palmSince:0, quietUntil:0}; hands.set(source,state); }
+    const wasDown = state.down;
+    let point, pinch, wantDown, wantUp, palm = null;
+    if (source.hand) {
+      const at = name => { const pose = jointPose(frame,source.hand.get(name),space);
+        return pose && new T.Vector3().copy(pose.transform.position); };
+      const index = at('index-finger-tip'), thumb = at('thumb-tip');
+      if (index && thumb) {
+        const distance = index.distanceTo(thumb);
+        point = index; pinch = index.clone().lerp(thumb,.5);
+        wantDown = selecting.has(source) || distance < .022;
+        wantUp = !selecting.has(source) && distance > .032;
+      }
+      const wrist = at('wrist'), a = at('index-finger-phalanx-proximal'), b = at('pinky-finger-phalanx-proximal');
+      const middle = at('middle-finger-phalanx-proximal'), tip = at('middle-finger-tip');
+      if (wrist && a && b && middle && tip) {
+        const facing = a.clone().sub(wrist).cross(b.clone().sub(wrist)).normalize();
+        if (source.handedness === 'left') facing.negate();
+        const open = tip.distanceTo(wrist) > middle.distanceTo(wrist)*1.45;
+        palm = {center:wrist.clone().lerp(middle,.62), facing, forward:middle.clone().sub(wrist).normalize(),
+          up:facing.y > .72 && open, level:facing.y > .35, grab:false};
+      }
+    } else {
+      // Controllers: trigger pinches, the grip button holds the plane.
+      const pose = frame.getPose(source.gripSpace || source.targetRaySpace, space);
+      const aim = frame.getPose(source.targetRaySpace, space);
+      if (pose && aim) {
+        point = pinch = new T.Vector3().copy(pose.transform.position);
+        const trigger = !!source.gamepad?.buttons[0]?.pressed, grip = !!source.gamepad?.buttons[1]?.pressed;
+        wantDown = trigger; wantUp = !trigger;
+        palm = {center:point.clone(), facing:up.clone(), grab:grip, up:grip, level:grip,
+          forward:new T.Vector3(0,0,-1).applyQuaternion(aim.transform.orientation)};
+      }
+    }
+    if (!point) {
+      // Fingers hide each other during a pinch: ride out short gaps.
+      if (now-state.seen > LOST) { state.down = state.armed = false; state.action = null; state.palmSince = 0; }
       return null;
     }
-    const point = new T.Vector3().copy(index.transform.position);
-    const distance = point.distanceTo(thumb.transform.position);
-    const wasDown = state.down;
-    if (distance > .038) { state.down = false; state.armed = true; }
-    else if (distance < .022 && state.armed) state.down = true;
-    return {state, point, pressed: !wasDown && state.down,
-      released: wasDown && !state.down};
+    state.seen = now;
+    if (wantUp) { state.down = false; state.armed = true; }
+    else if (wantDown && state.armed) state.down = true;
+    if (palm && source.hand) palm.grab = state.down;
+    return {state, point, pinch, palm, pressed:!wasDown && state.down, released:wasDown && !state.down};
   }
 
   function pointer(source, frame, space) {
@@ -262,152 +310,207 @@
     return true;
   }
 
-  function aimPlacement(frame, source, viewer) {
-    if (!pointer(source, frame, base)) return;
-    if (ray.ray.direction.y > -.08) return;
+  const aimPoint = new T.Vector3();
+  function floorHit(frame, source) {
+    if (!pointer(source, frame, base) || ray.ray.direction.y > -.08) return null;
     const hit = ray.ray.intersectPlane(floor, new T.Vector3());
-    if (!hit || hit.distanceTo(ray.ray.origin) > 3) return;
+    return hit && hit.distanceTo(ray.ray.origin) <= 5 ? hit : null;
+  }
+  function setPlacement(viewer) {
     const p = viewer.transform.position;
-    placementRotation.setFromAxisAngle(up, Math.atan2(p.x - hit.x, p.z - hit.z));
-    const center = new T.Vector3(seat.x, 0, seat.z + .8);
-    placementOrigin.copy(hit).sub(center.applyQuaternion(placementRotation));
-    placedSpace = base.getOffsetReferenceSpace(new XRRigidTransform(
-      placementOrigin, placementRotation));
+    placementRotation.setFromAxisAngle(up, Math.atan2(p.x-aimPoint.x, p.z-aimPoint.z));
+    placementOrigin.copy(aimPoint).sub(pivot.clone().applyQuaternion(placementRotation));
+    placedSpace = base.getOffsetReferenceSpace(new XRRigidTransform(placementOrigin, placementRotation));
     candidate = true;
   }
 
+  function clearActions() { for (const state of hands.values()) state.action = null; }
   function rePlace(now) {
-    phase = 'clearing'; phaseStart = now;
-    locked = true; candidate = true; fishSelected = false; active = null;
-    for (const state of hands.values()) state.action = null;
-    footprint.visible = true;
-    scaling = null; suppressPlacement = true;
+    phase = 'clearing'; phaseStart = now; locked = true;
+    clearActions(); scaling = null; carry = null; handPlane.visible = false;
+  }
+  const toRoom = point => point.clone().sub(shift).divideScalar(roomScale);
+
+  // Palm up brings a paper plane; a flick, or letting go of it while the hand
+  // moves, sends it to her.
+  function updateCarry(samples, now, dt) {
+    if (carry) {
+      const sample = samples.find(([source]) => source === carry.source)?.[1];
+      let launch = false;
+      if (sample?.palm) {
+        const {palm} = sample;
+        const at = palm.grab && carry.source.hand ? sample.pinch.clone() : palm.center.clone().addScaledVector(palm.facing,.045);
+        if (carry.last && dt > 0) {
+          const velocity = palm.center.clone().sub(carry.last).divideScalar((now-carry.lastAt)/1000);
+          if (velocity.length() < 8) { carry.velocity.lerp(velocity,.55); carry.trail.push({t:now, v:carry.velocity.clone()}); }
+        }
+        carry.last = palm.center.clone(); carry.lastAt = now;
+        carry.trail = carry.trail.filter(k => now-k.t < 260);
+        const best = carry.trail.reduce((a,b) => b.v.length() > a.length() ? b.v : a, new T.Vector3());
+        const speed = carry.velocity.length(), settled = now-carry.born > 350;
+        if (settled && carry.grab && !palm.grab) launch = best.length() > .45;
+        else if (settled && !palm.grab) launch = best.length() > 1.05 && speed < best.length()*.72;
+        carry.best = best; carry.grab = palm.grab;
+        if (palm.level || palm.grab || speed > .5) carry.heldAt = now;
+        handPlane.position.copy(at);
+        handPlane.lookAt(at.clone().add(palm.forward));
+        handPlane.scale.setScalar(carry.size*T.MathUtils.smoothstep(now-carry.born,0,300));
+        handPlane.visible = true;
+      } else if (now-carry.lastAt > 120 && carry.best?.length() > 1.05) launch = true;
+      if (launch) {
+        const best = carry.best.clone();
+        if (!paperPlane.start({from:toRoom(handPlane.position), direction:best.normalize(), scale:carry.size/roomScale}))
+          hint('等她坐回窗下再丢纸飞机',now,2.5);
+        const state = hands.get(carry.source);
+        if (state) { state.palmSince = 0; state.action = null; }
+        carry = null; handPlane.visible = false;
+      } else if (now-carry.heldAt > 700) { carry = null; handPlane.visible = false; }
+      return;
+    }
+    if (paperPlane.active) return;
+    for (const [source,sample] of samples) {
+      if (!sample?.palm) continue;
+      const {state,palm} = sample;
+      if (!palm.up || (source.hand && state.down)) { state.palmSince = 0; continue; }
+      if (!state.palmSince) state.palmSince = now;
+      if (now-state.palmSince < 350) continue;
+      if (goldfish.busy) { hint('等她坐回窗下再丢纸飞机',now,1.5); continue; }
+      carry = {source, born:now, heldAt:now, lastAt:now, last:null, velocity:new T.Vector3(), trail:[], best:null,
+        grab:palm.grab, size:T.MathUtils.clamp(roomScale,.45,.8)};
+      return;
+    }
   }
 
+  function updateBeads(samples, show) {
+    for (const [source,sample] of samples) {
+      let bead = beads.get(source);
+      if (!bead) { bead = new T.Mesh(beadGeometry,beadMaterial); bead.renderOrder = 2100; bead.scale.setScalar(.001); beads.set(source,bead); beadGroup.add(bead); }
+      const on = show && sample?.state.down && sample.state.action === 'fish';
+      if (on) bead.position.copy(sample.pinch);
+      bead.scale.setScalar(T.MathUtils.lerp(bead.scale.x,on ? .016 : .001,.3)); bead.visible = bead.scale.x > .002;
+    }
+    for (const [source,bead] of beads) if (!samples.some(([s]) => s === source)) { beadGroup.remove(bead); beads.delete(source); }
+  }
+
+  let bothSince = 0;
   function frame(now, frame) {
     if (!frame || !base) return;
-    const viewer = frame.getViewerPose(base);
-    if (!viewer) return;
-    const dt = lastTime ? Math.min(.08, (now - lastTime) / 1000) : 0;
+    const baseViewer = frame.getViewerPose(base);
+    if (!baseViewer) return;
+    const dt = lastTime ? Math.min(.08, (now-lastTime)/1000) : 0;
     lastTime = now;
-    const sources = Array.from(session.inputSources).filter(source => source.hand);
-    for (const source of hands.keys()) if (!sources.includes(source)) hands.delete(source);
-    // Prefer the right hand, retaining the current hand throughout a pinch.
-    if (!active || !sources.includes(active) || !hands.get(active)?.down)
-      active = sources.find(source => source.handedness === 'right') || sources[0] || null;
-    let nearest = null, nearestDistance = .85, tracked = 0;
-    const head = goldfish.movingPivots[2].clone().add(seat);
-    // Evaluate gestures before changing the placement reference for this frame.
-    const space = xr.getReferenceSpace();
-    const samples = sources.map(source => [source, handState(source, frame, space)]);
-    if (phase==='placing' && samples.filter(([,sample])=>sample?.state.down).length>=2)
-      suppressPlacement=true;
-    ui.position.copy(viewer.transform.position);
-    ui.quaternion.copy(viewer.transform.orientation);
-    // Convert the head-following menu into the scene's reference coordinates.
-    const matrix = new T.Matrix4().compose(placementOrigin, placementRotation, new T.Vector3(1,1,1));
-    if (placedSpace) {
-      ui.position.applyMatrix4(matrix.clone().invert());
-      ui.quaternion.premultiply(placementRotation.clone().invert());
+    if (!candidate) {
+      // Start in front of the visitor, so a pinch always has a place to confirm.
+      const forward = new T.Vector3(0,0,-1).applyQuaternion(baseViewer.transform.orientation).setY(0);
+      if (forward.lengthSq() < .01) forward.set(0,0,-1);
+      aimPoint.copy(baseViewer.transform.position).addScaledVector(forward.normalize(),1.6).setY(0);
+      setPlacement(baseViewer); xr.setReferenceSpace(placedSpace);
     }
-    ui.translateZ(-.95); ui.translateX(-.40); ui.translateY(-.30);
-    fishTool.visible = menu.visible = phase === 'active';
-    confirm.visible = phase === 'placing' && candidate;
-    const available = buttons.filter(b => b.visible);
-    let hovered = null;
-    ui.visible = true; ui.updateMatrixWorld(true);
+    const sources = Array.from(session.inputSources).filter(source =>
+      source.hand || (source.targetRayMode === 'tracked-pointer' && source.gamepad));
+    for (const source of hands.keys()) if (!sources.includes(source)) hands.delete(source);
+    // Everything this frame is measured in the space it will be drawn in.
+    const space = xr.getReferenceSpace(), viewer = frame.getViewerPose(space) || baseViewer;
+    const samples = sources.map(source => [source, handState(source,frame,space,now)]);
+    const tracked = samples.filter(([,sample]) => sample);
+    const pinched = tracked.filter(([,sample]) => sample.state.down);
+    const head = goldfish.movingPivots[2].clone().add(seat);
+    const controller = sources.length > 0 && !sources.some(source => source.hand);
+    let nearest = null, nearestDistance = .85;
     beam.visible = false;
-    for (const [source, sample] of samples) {
-      if (!sample) continue;
-      tracked++;
-      const {state, point, pressed, released} = sample;
-      const roomPoint = point.clone().sub(shift).divideScalar(roomScale);
-      if (phase === 'active') {
-        if (fishSelected) goldfish.touchFish(roomPoint);
-        const d = roomScale * roomPoint.distanceTo(head);
-        if (d < nearestDistance) { nearest = roomPoint; nearestDistance = d; }
-      }
-      if (source !== active) continue;
-      const hasRay = pointer(source, frame, space);
-      const menuHit = hasRay ? ray.intersectObjects(available, false)[0] : null;
-      hovered = menuHit?.object;
-      if (pressed) {
-        if (menuHit) state.action = menuHit.object === confirm ? 'confirm' : menuHit.object === fishTool ? 'toggleFish' : menuHit.object === menu ? 'place' : 'exit';
-        else state.action = phase === 'active' && fishSelected ? 'fish' : null;
-      }
-      if (released) {
-        const action = state.action; state.action = null;
-        if (action === 'toggleFish' && phase === 'active') {
-          fishSelected = !fishSelected;
-          continue;
+
+    // Two pinches always mean the room itself, never a fish or a placement.
+    if (pinched.length >= 2) clearActions();
+
+    if (phase === 'placing') {
+      if (pinched.length >= 2) {
+        const distance = pinched[0][1].pinch.distanceTo(pinched[1][1].pinch);
+        if (!scaling && distance > .06) scaling = {distance, scale:roomScale};
+        if (scaling) {
+          roomScale = T.MathUtils.clamp(scaling.scale*distance/scaling.distance,.15,1.3);
+          shift.copy(pivot).multiplyScalar(1-roomScale);
+          scaleMatrix.makeScale(roomScale,roomScale,roomScale).setPosition(shift);
         }
-        if (action === 'exit') { session.end(); return; }
-        if (action === 'place') { rePlace(now); continue; }
-        if (action === 'confirm' && phase === 'placing') { locked = true; phase = 'revealing'; phaseStart = now; }
-        if (action === 'fish' && phase === 'active' && fishSelected && !menuHit) {
-          goldfish.releaseFish(roomPoint);
-          noticeUntil = now + 900;
+      } else if (!pinched.length) scaling = null;
+      for (const [source,sample] of tracked) {
+        if (sample.pressed && pinched.length === 1) { sample.state.action = 'place'; active = source; }
+        if (sample.released && sample.state.action === 'place') {
+          sample.state.action = null; locked = true; phase = 'revealing'; phaseStart = now;
         }
       }
-      
-      if (hasRay) {
-        const end = menuHit ? menuHit.point : ray.ray.at(.8, new T.Vector3());
-        const positions = beam.geometry.attributes.position;
-        positions.setXYZ(0, ray.ray.origin.x, ray.ray.origin.y, ray.ray.origin.z);
-        positions.setXYZ(1, end.x, end.y, end.z); positions.needsUpdate = true;
-        beam.visible = true; beam.frustumCulled = false;
+      // Follow whichever hand points at the floor; hold still during a pinch.
+      if (!locked && !pinched.length) {
+        const order = sources.slice().sort((a,b) => (b === active)-(a === active) || (b.handedness === 'right')-(a.handedness === 'right'));
+        for (const source of order) {
+          const hit = floorHit(frame,source);
+          if (!hit) continue;
+          active = source;
+          aimPoint.lerp(hit,1-Math.exp(-14*dt)); setPlacement(baseViewer);
+          if (pointer(source,frame,space)) {
+            const positions = beam.geometry.attributes.position, end = ray.ray.at(hit.distanceTo(
+              new T.Vector3().copy(frame.getPose(source.targetRaySpace,base).transform.position)),new T.Vector3());
+            positions.setXYZ(0,ray.ray.origin.x,ray.ray.origin.y,ray.ray.origin.z);
+            positions.setXYZ(1,end.x,end.y,end.z); positions.needsUpdate = true;
+            beam.visible = true; beam.frustumCulled = false;
+          }
+          break;
+        }
       }
-      if (!locked && !suppressPlacement && !state.down && !menuHit) aimPlacement(frame, source, viewer);
+      hint(!tracked.length ? '请举起双手，或拿起手柄' : scaling ? '缩放 '+Math.round(roomScale*100)+'%'
+        : controller ? '指向地面，扣一下扳机放置\n同时按住双扳机缩放' : '指向地面，捏一下放置\n双手捏合缩放',now,1);
+    } else if (phase === 'active') {
+      // Holding both pinches reopens placement.
+      if (pinched.length >= 2 && !carry) {
+        if (!bothSince) bothSince = now;
+        if (now-bothSince > 900) { bothSince = 0; rePlace(now); }
+        else if (now-bothSince > 250) hint('继续捏住，重新调整场景',now,.5);
+      } else bothSince = 0;
+      if (phase === 'active') updateCarry(samples,now,dt);
+      for (const [source,sample] of phase === 'active' ? tracked : []) {
+        const {state,palm} = sample, carrying = carry?.source === source;
+        const tip = toRoom(sample.point), d = roomScale*tip.distanceTo(head);
+        if (d < nearestDistance) { nearest = tip; nearestDistance = d; }
+        if (!state.down && !carrying && now > state.quietUntil) goldfish.touchFish(tip);
+        // A pinch made palm-up belongs to the plane or to Quest's own menu.
+        if (sample.pressed && pinched.length === 1 && !carrying && !(source.hand && palm?.level)) state.action = 'fish';
+        if (sample.released && state.action === 'fish') {
+          state.action = null;
+          if (goldfish.count >= 10) hint('金鱼已经够多了',now,2);
+          else {
+            goldfish.releaseFish(toRoom(sample.pinch));
+            // Do not pop the new fish with the hand that just made it.
+            state.quietUntil = now+2600;
+            if (!goldfish.busy && goldfish.count < 5) hint('再放 '+(5-goldfish.count)+' 条，她会起身',now,1.8);
+          }
+        }
+      }
     }
 
-    const pinched=samples.filter(([,sample])=>sample?.state.down);
-    if (phase==='placing' && pinched.length>=2) {
-      const distance=pinched[0][1].point.distanceTo(pinched[1][1].point);
-      if (!scaling && distance>.06) scaling={distance,scale:roomScale};
-      if (scaling) {
-        roomScale=T.MathUtils.clamp(scaling.scale*distance/scaling.distance,.15,1.3);
-        shift.copy(pivot).multiplyScalar(1-roomScale);
-        scaleMatrix.makeScale(roomScale,roomScale,roomScale).setPosition(shift);
-      }
-      suppressPlacement=true;
-      for(const state of hands.values())state.action=null;
-    }
-    if (phase==='placing' && !pinched.length) {scaling=null;suppressPlacement=false;}
     if (phase === 'revealing') {
       const progress = T.MathUtils.clamp((now-phaseStart)/2200,0,1);
       reveal.value = progress*progress*(3-2*progress);
       if (progress >= 1) {
-        phase = 'active';
-        // A pinch started during appearance cannot release a fish later.
-        for (const state of hands.values()) state.action = null;
+        phase = 'active'; clearActions(); bothSince = 0;
+        hint(controller ? '扣扳机放金鱼 · 按住侧键拿纸飞机，丢给她\n双扳机按住不放可重新调整'
+          : '捏一下放金鱼 · 掌心朝上托出纸飞机，丢给她\n双手捏住不放可重新调整',now,9);
       }
     } else if (phase === 'clearing') {
       reveal.value = Math.max(0,1-(now-phaseStart)/400);
-      if (reveal.value === 0) {
-        phase = 'placing'; locked = false; active = null;
-        for (const state of hands.values()) state.action = null;
-      }
+      if (reveal.value === 0) { phase = 'placing'; locked = false; clearActions(); }
     } else reveal.value = phase === 'active' ? 1 : 0;
-    for (const b of buttons)
-      b.material.color.setHex(b === hovered ? 0xffdfa0 : b === fishTool && fishSelected ? 0x9ae4ba : 0xffffff);
-    footprint.visible = candidate && (phase === 'placing' || phase === 'clearing');
-    footprint.position.set(seat.x,0,seat.z+.8);
-    particles.visible=candidate && phase!=='active';
-    particleMaterial.uniforms.time.value=now/1000;
-    particleMaterial.uniforms.gather.value=reveal.value;
-    particleMaterial.uniforms.alpha.value=.72*(1-reveal.value);
-    // Joint samples and the renderer use the same reference space for this frame.
-    drawHands(frame,sources);
-    if (!tracked) message('请把双手放到面前');
-    else if (phase === 'placing')
-      message(scaling ? '缩放 '+Math.round(roomScale*100)+'%' : candidate ? '双手捏合缩放 · 确认放置' : '指向地面选位');
-    else if (phase === 'revealing') message('教室正在显现');
-    else if (phase === 'clearing') message('正在调整场景');
-    else if (!fishSelected) message('选择「金鱼」开启互动');
-    else message(now < noticeUntil ? '手势已识别' : '捏合松开放鱼');
+
+    updateBeads(samples,phase === 'active');
+    footprint.visible = phase === 'placing' || phase === 'clearing';
+    footprint.position.set(pivot.x,0,pivot.z);
+    particles.visible = phase !== 'active';
+    particleMaterial.uniforms.time.value = now/1000;
+    particleMaterial.uniforms.gather.value = reveal.value;
+    particleMaterial.uniforms.alpha.value = .72*(1-reveal.value);
+    drawHands(frame,sources.filter(source => source.hand));
+    drawHint(now,viewer);
     if (phase === 'active') {
       paperPlane.update(dt);
-      if (!paperPlane.active) goldfish.lookAt = !goldfish.busy ? nearest : null;
+      if (!paperPlane.active) goldfish.lookAt = goldfish.busy ? null : carry ? toRoom(handPlane.position) : nearest;
       goldfish.update(dt); elapsed.value += dt;
       if (windEnabled) vegetation.userData.wind.value += dt;
       updateSceneDetails();
@@ -416,21 +519,21 @@
       sceneAudio.setMemory(0);
     }
     renderRoom();
-    if (placedSpace && space!==placedSpace) xr.setReferenceSpace(placedSpace);
+    if (placedSpace && space !== placedSpace) xr.setReferenceSpace(placedSpace);
   }
 
   function restore() {
     renderer.setAnimationLoop(null); xr.setReferenceSpace(null); xr.enabled = false;
     scene.background = savedBackground; renderer.setClearAlpha(savedAlpha);
     shader.uniforms.mrView.value = 0; goldfish.lookAt = null;
-    ui.visible = footprint.visible = beam.visible = particles.visible = false;
-    scaling=null;suppressPlacement=false;
-    drawHands(null,[]); fishSelected = false;
+    label.visible = handPlane.visible = footprint.visible = beam.visible = particles.visible = false;
+    scaling = carry = null; bothSince = hintUntil = 0; drawnHint = null; selecting.clear();
+    updateBeads([],false); drawHands(null,[]);
     reveal.value = 1; phase = 'placing'; phaseStart = 0;
     session = base = placedSpace = null;
     locked = candidate = false; active = null; lastTime = 0;
     hands.clear(); placementOrigin.set(0,0,0); placementRotation.identity();
-    button.disabled = false; lastMessage = ''; status.textContent = '';
+    button.disabled = false; status.textContent = '';
     requestAnimationFrame(() => render());
   }
 
@@ -438,11 +541,13 @@
     button.disabled = true;
     try {
       session = await navigator.xr.requestSession('immersive-ar', {
-        requiredFeatures: ['local-floor', 'hand-tracking']
+        requiredFeatures: ['local-floor'], optionalFeatures: ['hand-tracking']
       });
       xr.enabled = true; xr.setReferenceSpaceType('local-floor');
       await xr.setSession(session);
       session.addEventListener('end', restore, {once:true});
+      session.addEventListener('selectstart', onSelectStart);
+      session.addEventListener('selectend', onSelectEnd);
       base = xr.getReferenceSpace();
       scene.background = null; renderer.setClearAlpha(0);
       shader.uniforms.mrView.value = 1;
@@ -450,8 +555,8 @@
       renderer.setAnimationLoop(frame);
     } catch (error) {
       if (session) await session.end().catch(() => {});
-      restore(); status.textContent = '无法进入 MR，请检查手部追踪权限。' + error.message;
+      restore(); status.textContent = '无法进入 MR：' + error.message;
     }
   };
-  button.title = 'MR v6 · 指向地面，捏合并松开确认教室位置';
+  button.title = 'MR v8 · 指向地面，捏一下放置教室';
 })();
