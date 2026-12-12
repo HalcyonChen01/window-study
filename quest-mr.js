@@ -4,7 +4,7 @@
   if (!navigator.xr) return;
   navigator.xr.isSessionSupported('immersive-ar').then(ok => {
     button.hidden = !ok;
-    if (ok) status.textContent = 'MR v4 · 指向地面，捏合并松开确认位置';
+    if (ok) status.textContent = 'MR v5 · 指向地面，捏合并松开确认位置';
   }).catch(() => {});
 
   const xr = renderer.xr;
@@ -17,35 +17,23 @@
   const placementOrigin = new T.Vector3();
   const hands = new Map();
   const helpers = new Set();
-  const preparedNodes = new WeakSet();
-  const reveal = {value: 1};
+  const roomScale = .70;
+  const pivot = new T.Vector3(seat.x,0,seat.z+.8);
+  const shift = pivot.clone().multiplyScalar(1-roomScale);
+  const scaleMatrix = new T.Matrix4().makeScale(roomScale,roomScale,roomScale).setPosition(shift);
+  const reveal = {value:1};
+  const previewOpacity = .25;
   let phase = 'placing', phaseStart = 0;
-  const changedMaterials = new Map();
-  // One uniform fades the authored materials without replacing their existing shaders.
-  function prepareNode(node) {
-    if (preparedNodes.has(node)) return;
-    preparedNodes.add(node);
-    node.traverse(object => {
-    const materials = Array.isArray(object.material) ? object.material : [object.material];
-    for (const material of materials) {
-      if (!material || changedMaterials.has(material)) continue;
-      const compile = material.onBeforeCompile;
-      const cacheKey = material.customProgramCacheKey;
-      changedMaterials.set(material, {compile, cacheKey});
-      material.onBeforeCompile = function(program, renderer) {
-        compile.call(this, program, renderer);
-        program.uniforms.mrAppearance = reveal;
-        program.fragmentShader = 'uniform float mrAppearance;\n' + program.fragmentShader;
-        program.fragmentShader = program.fragmentShader.replace(/void main\s*\(\s*\)\s*{/, match =>
-          match + '\nif(mrAppearance < 1. && (mrAppearance <= 0. || fract(dot(floor(gl_FragCoord.xy),vec2(.754877666,.569840296))) > mrAppearance)) discard;\n');
-      };
-      material.customProgramCacheKey = function() {
-        return cacheKey.call(this) + ':mr-appearance-v3';
-      };
-      material.needsUpdate = true;
-    }
-    });
-  }
+
+  // Fade the composed room as one layer, including alpha used by Quest passthrough.
+  const fade = new T.Mesh(new T.PlaneGeometry(2,2), new T.ShaderMaterial({
+    uniforms:{amount:reveal}, transparent:true, depthTest:false, depthWrite:false,
+    blending:T.CustomBlending, blendSrc:T.ZeroFactor, blendDst:T.SrcAlphaFactor,
+    blendSrcAlpha:T.ZeroFactor, blendDstAlpha:T.SrcAlphaFactor,
+    vertexShader:'void main(){gl_Position=vec4(position.xy,0.,1.);}',
+    fragmentShader:'uniform float amount; void main(){gl_FragColor=vec4(0.,0.,0.,amount);}'
+  }));
+  fade.frustumCulled=false; fade.renderOrder=900; fade.visible=false; scene.add(fade);
   const savedBackground = scene.background;
   const savedAlpha = renderer.getClearAlpha();
   let session, base, placedSpace, lastTime = 0, locked = false;
@@ -113,12 +101,16 @@
   outline.add(personMarker);
   outline.visible = false; scene.add(outline);
 
-  // Render solid hand surfaces in a separate pass so classroom depth cannot hide them.
-  const handOverlay = new T.Scene();
-  handOverlay.add(new T.HemisphereLight(0xfff1d9,0x74697e,1.9));
-  const handLight = new T.DirectionalLight(0xffdfbd,1.8);
-  handLight.position.set(-2,4,2); handOverlay.add(handLight);
-  const handMaterial = new T.MeshStandardMaterial({color:0xe8bd9d,roughness:.72});
+  // Render in the same stereo frame, after the room and its preview opacity pass.
+  const handOverlay = new T.Group();
+  handOverlay.renderOrder=2000;
+  scene.add(handOverlay);
+  const handMaterial = new T.MeshMatcapMaterial({color:0xffdbb6, transparent:true,
+    opacity:1, depthTest:false, depthWrite:false});
+  const jointCounts = {left:0,right:0};
+  function jointPose(frame, joint, space) {
+    return joint && (frame.getJointPose(joint,space) || frame.getPose(joint,space));
+  }
   const handGeometry = new T.SphereGeometry(1,12,8);
   const chains = [
     ['wrist','thumb-metacarpal','thumb-phalanx-proximal','thumb-phalanx-distal','thumb-tip'],
@@ -132,6 +124,7 @@
   const axis = new T.Vector3(), across = new T.Vector3(), normal = new T.Vector3();
   const orientation = new T.Matrix4();
   function drawHands(frame,sources) {
+    jointCounts.left = jointCounts.right = 0;
     for (const [source,mesh] of modelByHand) {
       if (sources.includes(source)) continue;
       handOverlay.remove(mesh); mesh.dispose(); modelByHand.delete(source);
@@ -140,6 +133,7 @@
       let mesh = modelByHand.get(source);
       if (!mesh) {
         mesh = new T.InstancedMesh(handGeometry,handMaterial,64);
+        mesh.renderOrder=2000; mesh.layers.enable(1); mesh.layers.enable(2);
         mesh.frustumCulled = false; mesh.instanceMatrix.setUsage(T.DynamicDrawUsage);
         modelByHand.set(source,mesh); handOverlay.add(mesh);
       }
@@ -147,7 +141,7 @@
       const joints = new Map();
       for (const name of jointNames) {
         const joint = source.hand.get(name);
-        const pose = joint && frame.getJointPose(joint,xr.getReferenceSpace());
+        const pose = jointPose(frame,joint,xr.getReferenceSpace());
         if (!pose) continue;
         const point = new T.Vector3().copy(pose.transform.position);
         const radius = T.MathUtils.clamp(pose.radius || .009,.006,.022);
@@ -182,43 +176,57 @@
           part.updateMatrix(); mesh.setMatrixAt(count++,part.matrix);
         }
       }
+      jointCounts[source.handedness]=joints.size;
       mesh.count=count; mesh.visible=count>0; mesh.instanceMatrix.needsUpdate=true;
     }
   }
 
+  // Gameplay runs in authored coordinates. Apply the anchored scale only for drawing,
+  // so newly spawned fish, their light sources and animated meshes share it.
+  const savedMatrices = new WeakMap();
   function renderRoom() {
-    const worldNodes = scene.children.filter(node => !helpers.has(node));
-    worldNodes.forEach(prepareNode);
-    const hidden = phase === 'placing';
-    const visibility = worldNodes.map(node => node.visible);
-    if (hidden) worldNodes.forEach(node => node.visible=false);
-    renderer.render(scene,eye);
-    worldNodes.forEach((node,i) => node.visible=visibility[i]);
-    const autoClear = renderer.autoClear;
-    renderer.autoClear = false;
-    renderer.clearDepth();
-    renderer.render(handOverlay,eye);
-    renderer.autoClear = autoClear;
+    const nodes = scene.children.filter(n=>!helpers.has(n) || n===outline || n===footprint);
+    for (const node of nodes) {
+      if (node.matrixAutoUpdate) node.updateMatrix();
+      let saved=savedMatrices.get(node);
+      if (!saved) { saved={matrix:new T.Matrix4()}; savedMatrices.set(node,saved); }
+      saved.matrix.copy(node.matrix); saved.auto=node.matrixAutoUpdate; saved.visible=node.visible;
+      node.matrixAutoUpdate=false;
+      node.matrix.premultiply(scaleMatrix); node.matrixWorldNeedsUpdate=true;
+      if (!candidate && phase==='placing') node.visible=false;
+    }
+    fade.visible=candidate && reveal.value<1;
+    try { renderer.render(scene,eye); }
+    finally {
+      fade.visible=false;
+      for (const node of nodes) {
+        const saved=savedMatrices.get(node);
+        node.matrix.copy(saved.matrix); node.matrixAutoUpdate=saved.auto; node.visible=saved.visible;
+        node.updateMatrixWorld(true);
+      }
+    }
   }
 
-  for (const node of [ui,footprint,beam,outline]) helpers.add(node);
-
+  for (const node of [ui,footprint,beam,outline,handOverlay,fade]) helpers.add(node);
+  footprint.material.transparent=true; footprint.material.depthTest=false;
+  footprint.renderOrder=950; outline.renderOrder=950; ui.renderOrder=1100;
   function message(text) {
+    text += '  ·  左 '+jointCounts.left+'/25  右 '+jointCounts.right+'/25';
     if (text === lastMessage) return;
     lastMessage = text; status.textContent = text;
     const ctx = labelCanvas.getContext('2d');
     ctx.clearRect(0, 0, 1024, 160);
     ctx.fillStyle = 'rgba(23,33,30,.92)'; ctx.fillRect(0, 0, 1024, 160);
     ctx.fillStyle = '#ffe4ba'; ctx.font = '38px sans-serif'; ctx.textAlign = 'center';
-    ctx.fillText(text, 512, 95);
+    ctx.fillText(text, 512, 95, 990);
     labelTexture.needsUpdate = true;
   }
 
   function handState(source, frame, space) {
     let state = hands.get(source);
     if (!state) { state = {down: false, armed: false, action: null}; hands.set(source, state); }
-    const index = frame.getJointPose(source.hand.get('index-finger-tip'), space);
-    const thumb = frame.getJointPose(source.hand.get('thumb-tip'), space);
+    const index = jointPose(frame,source.hand.get('index-finger-tip'), space);
+    const thumb = jointPose(frame,source.hand.get('thumb-tip'), space);
     if (!index || !thumb) {
       state.down = false; state.armed = false; state.action = null;
       return null;
@@ -251,7 +259,6 @@
     placementOrigin.copy(hit).sub(center.applyQuaternion(placementRotation));
     placedSpace = base.getOffsetReferenceSpace(new XRRigidTransform(
       placementOrigin, placementRotation));
-    xr.setReferenceSpace(placedSpace);
     candidate = true;
   }
 
@@ -296,10 +303,11 @@
       if (!sample) continue;
       tracked++;
       const {state, point, pressed, released} = sample;
+      const roomPoint = point.clone().sub(shift).divideScalar(roomScale);
       if (phase === 'active') {
-        if (fishSelected) goldfish.touchFish(point);
-        const d = point.distanceTo(head);
-        if (d < nearestDistance) { nearest = point; nearestDistance = d; }
+        if (fishSelected) goldfish.touchFish(roomPoint);
+        const d = roomScale * roomPoint.distanceTo(head);
+        if (d < nearestDistance) { nearest = roomPoint; nearestDistance = d; }
       }
       if (source !== active) continue;
       const hasRay = pointer(source, frame, space);
@@ -319,7 +327,7 @@
         if (action === 'place') { rePlace(now); continue; }
         if (action === 'confirm' && phase === 'placing') { locked = true; phase = 'revealing'; phaseStart = now; }
         if (action === 'fish' && phase === 'active' && fishSelected && !menuHit) {
-          goldfish.releaseFish(point.clone());
+          goldfish.releaseFish(roomPoint);
           noticeUntil = now + 900;
         }
       }
@@ -336,19 +344,19 @@
 
     if (phase === 'revealing') {
       const progress = T.MathUtils.clamp((now-phaseStart)/2200,0,1);
-      reveal.value = progress*progress*(3-2*progress);
+      reveal.value = previewOpacity+(1-previewOpacity)*progress*progress*(3-2*progress);
       if (progress >= 1) {
         phase = 'active';
         // A pinch started during appearance cannot release a fish later.
         for (const state of hands.values()) state.action = null;
       }
     } else if (phase === 'clearing') {
-      reveal.value = Math.max(0,1-(now-phaseStart)/400);
-      if (reveal.value === 0) {
+      reveal.value = Math.max(previewOpacity,1-(now-phaseStart)/400);
+      if (reveal.value === previewOpacity) {
         phase = 'placing'; locked = false; active = null;
         for (const state of hands.values()) state.action = null;
       }
-    } else reveal.value = phase === 'active' ? 1 : 0;
+    } else reveal.value = phase === 'active' ? 1 : previewOpacity;
     for (const b of buttons)
       b.material.color.setHex(b === hovered ? 0xffdfa0 : b === fishTool && fishSelected ? 0x9ae4ba : 0xffffff);
     footprint.visible = candidate && (phase === 'placing' || phase === 'clearing');
@@ -356,6 +364,8 @@
     outline.visible = candidate && (phase !== 'active');
     outlineMaterial.opacity = phase === 'revealing' ? .7*(1-reveal.value) : .7;
     personMarker.material.opacity = outlineMaterial.opacity;
+    // Joint samples and the renderer use the same reference space for this frame.
+    drawHands(frame,sources);
     if (!tracked) message('未追踪到手 · 请把双手放到面前并张开');
     else if (phase === 'placing')
       message(candidate ? '捏合并松开确认位置 · 右手指向地面调整' : '请用手指向附近地面');
@@ -373,8 +383,8 @@
       goldfish.lookAt = null;
       sceneAudio.setMemory(0);
     }
-    drawHands(frame,sources);
     renderRoom();
+    if (placedSpace && space!==placedSpace) xr.setReferenceSpace(placedSpace);
   }
 
   function restore() {
@@ -410,5 +420,5 @@
       restore(); status.textContent = '无法进入 MR，请检查手部追踪权限。' + error.message;
     }
   };
-  button.title = 'MR v4 · 指向地面，捏合并松开确认教室位置';
+  button.title = 'MR v5 · 指向地面，捏合并松开确认教室位置';
 })();

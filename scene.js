@@ -107,7 +107,7 @@ const windowLight=`uniform float lightSlope;
  }`;
 const layers=new T.InstancedMesh(new T.PlaneGeometry(3.25,2.2),new T.ShaderMaterial({
  uniforms:{lightSlope},transparent:true,depthWrite:false,side:T.DoubleSide,blending:T.AdditiveBlending,
- vertexShader:`varying vec3 world;void main(){world=(instanceMatrix*vec4(position,1.)).xyz;gl_Position=projectionMatrix*viewMatrix*vec4(world,1.);}`,
+ vertexShader:`varying vec3 world;void main(){world=(instanceMatrix*vec4(position,1.)).xyz;gl_Position=projectionMatrix*modelViewMatrix*vec4(world,1.);}`,
  fragmentShader:`varying vec3 world;${windowLight}
  void main(){float f=shaft(world);gl_FragColor=vec4(.98,.57,.47,.010*f);}`
 }),44);
