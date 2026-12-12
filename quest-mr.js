@@ -4,7 +4,7 @@
   if (!navigator.xr) return;
   navigator.xr.isSessionSupported('immersive-ar').then(ok => {
     button.hidden = !ok;
-    if (ok) status.textContent = 'MR v5 · 指向地面，捏合并松开确认位置';
+    if (ok) status.textContent = 'MR v6 · 指向地面选位 · 双手捏合缩放 · 点击确认';
   }).catch(() => {});
 
   const xr = renderer.xr;
@@ -17,12 +17,13 @@
   const placementOrigin = new T.Vector3();
   const hands = new Map();
   const helpers = new Set();
-  const roomScale = .70;
+  let roomScale = .70;
+  let scaling = null, suppressPlacement = false;
   const pivot = new T.Vector3(seat.x,0,seat.z+.8);
   const shift = pivot.clone().multiplyScalar(1-roomScale);
   const scaleMatrix = new T.Matrix4().makeScale(roomScale,roomScale,roomScale).setPosition(shift);
   const reveal = {value:1};
-  const previewOpacity = .25;
+
   let phase = 'placing', phaseStart = 0;
 
   // Fade the composed room as one layer, including alpha used by Quest passthrough.
@@ -44,23 +45,25 @@
   const labelCanvas = document.createElement('canvas');
   labelCanvas.width = 1024; labelCanvas.height = 160;
   const labelTexture = new T.CanvasTexture(labelCanvas);
-  const label = new T.Mesh(new T.PlaneGeometry(.68, .106),
+  const label = new T.Mesh(new T.PlaneGeometry(.30, .042),
     new T.MeshBasicMaterial({map: labelTexture, transparent: true, depthTest: false}));
   ui.add(label);
-  const menu = new T.Mesh(new T.PlaneGeometry(.21, .065),
+  const menu = new T.Mesh(new T.PlaneGeometry(.125, .045),
     new T.MeshBasicMaterial({color: 0xffffff, transparent:true, depthTest:false, depthWrite:false}));
-  menu.position.set(0, -.10, .002); ui.add(menu);
+  menu.position.set(.072, -.065, .002); ui.add(menu);
   const exit = new T.Mesh(menu.geometry, menu.material.clone());
-  exit.position.set(.23, -.10, .002); ui.add(exit);
+  exit.position.set(.072, -.12, .002); ui.add(exit);
   const fishTool = new T.Mesh(menu.geometry, menu.material.clone());
-  fishTool.position.set(-.23, -.10, .002); ui.add(fishTool);
-  const buttons = [fishTool, menu, exit];
-  for (const [mesh, text] of [[fishTool,'金鱼'],[menu, '重新放置'], [exit, '退出 MR']]) {
+  fishTool.position.set(-.072, -.065, .002); ui.add(fishTool);
+  const confirm = new T.Mesh(menu.geometry,menu.material.clone());
+  confirm.position.set(-.072,-.065,.002);ui.add(confirm);
+  const buttons = [confirm,fishTool,menu,exit];
+  for (const [mesh, text] of [[confirm,'确认放置'],[fishTool,'金鱼'],[menu, '调整场景'], [exit, '退出 MR']]) {
     const canvas = document.createElement('canvas');
     canvas.width = 512; canvas.height = 160;
     const ctx = canvas.getContext('2d');
-    ctx.fillStyle = '#d9c995'; ctx.fillRect(0, 0, 512, 160);
-    ctx.fillStyle = '#17211e'; ctx.font = '54px sans-serif';
+    ctx.fillStyle = '#253139'; ctx.fillRect(0, 0, 512, 160);
+    ctx.fillStyle = '#ffe4bd'; ctx.font = '54px sans-serif';
     ctx.textAlign = 'center'; ctx.fillText(text, 256, 101);
     mesh.material.map = new T.CanvasTexture(canvas); mesh.material.needsUpdate = true;
     mesh.renderOrder = 1001;
@@ -79,28 +82,39 @@
   beam.visible = false; beam.renderOrder = 1000; scene.add(beam);
 
 
-  const outline = new T.Group();
-  const outlineMaterial = new T.LineBasicMaterial({
-    color: 0xffd599, transparent: true, opacity: .7, depthWrite: false
-  });
-  function outlinePath(points) {
-    const line = new T.Line(new T.BufferGeometry().setFromPoints(
-      points.map(p => new T.Vector3(...p))), outlineMaterial);
-    outline.add(line);
+  // A sparse sample of the existing surface splats retains the authored silhouette.
+  const centers=cloud.geometry.getAttribute('center'), colors=cloud.geometry.getAttribute('tint');
+  const count=Math.ceil(centers.count/29);
+  const positions=new Float32Array(count*3), tints=new Float32Array(count*3);
+  for(let i=0;i<count;i++) {
+    const source=Math.min(i*29,centers.count-1);
+    positions.set([centers.getX(source),centers.getY(source),centers.getZ(source)],i*3);
+    tints.set([colors.getX(source),colors.getY(source),colors.getZ(source)],i*3);
   }
-  const left = seat.x - 1, right = seat.x + 1, back = seat.z - .2;
-  outlinePath([[left,0,back],[left,2.1,back],[right,2.1,back],[right,0,back]]);
-  outlinePath([[left,.85,back],[right,.85,back]]);
-  for (const x of [left+.5,left+1,left+1.5])
-    outlinePath([[x,.85,back],[x,2.1,back]]);
-  outlinePath([[right,0,back],[right,1.9,back],[right,1.6,back+1],[right,0,back+1]]);
-  const personMarker = new T.Mesh(new T.RingGeometry(.13,.15,32),
-    new T.MeshBasicMaterial({color:0xffd599, side:T.DoubleSide, transparent:true, opacity:.8}));
-  personMarker.rotation.x = -Math.PI/2;
-  personMarker.position.set(seat.x,.03,seat.z+.15);
-  outline.add(personMarker);
-  outline.visible = false; scene.add(outline);
-
+  const particleGeometry=new T.BufferGeometry();
+  particleGeometry.setAttribute('position',new T.BufferAttribute(positions,3));
+  particleGeometry.setAttribute('color',new T.BufferAttribute(tints,3));
+  const particleMaterial=new T.ShaderMaterial({
+    uniforms:{time:{value:0},gather:{value:0},alpha:{value:.72}},
+    vertexShader:`uniform float time,gather;attribute vec3 color;varying vec3 tint;
+    void main(){
+      tint=color;
+      float seed=dot(position,vec3(17.13,41.7,93.1));
+      vec3 jitter=vec3(sin(seed+time*.5),cos(seed*1.3+time*.4),sin(seed*.7+time*.6));
+      vec3 p=position+jitter*.035*(1.-gather);
+      vec4 view=modelViewMatrix*vec4(p,1.);
+      gl_Position=projectionMatrix*view;
+      gl_PointSize=clamp(8./max(.5,-view.z),1.5,5.);
+    }`,
+    fragmentShader:`uniform float alpha;varying vec3 tint;
+    void main(){float d=length(gl_PointCoord-.5)*2.;if(d>1.)discard;
+    gl_FragColor=vec4(max(tint,vec3(.08))*(1.15+.5*(1.-d)),alpha*(1.-smoothstep(.4,1.,d)));
+    #include <colorspace_fragment>
+    }`,
+    transparent:true,depthWrite:false,depthTest:true
+  });
+  const particles=new T.Points(particleGeometry,particleMaterial);
+  particles.frustumCulled=false;particles.renderOrder=925;particles.visible=false;scene.add(particles);
   // Render in the same stereo frame, after the room and its preview opacity pass.
   const handOverlay = new T.Group();
   handOverlay.renderOrder=2000;
@@ -185,7 +199,7 @@
   // so newly spawned fish, their light sources and animated meshes share it.
   const savedMatrices = new WeakMap();
   function renderRoom() {
-    const nodes = scene.children.filter(n=>!helpers.has(n) || n===outline || n===footprint);
+    const nodes = scene.children.filter(n=>!helpers.has(n) || n===particles || n===footprint);
     for (const node of nodes) {
       if (node.matrixAutoUpdate) node.updateMatrix();
       let saved=savedMatrices.get(node);
@@ -193,7 +207,7 @@
       saved.matrix.copy(node.matrix); saved.auto=node.matrixAutoUpdate; saved.visible=node.visible;
       node.matrixAutoUpdate=false;
       node.matrix.premultiply(scaleMatrix); node.matrixWorldNeedsUpdate=true;
-      if (!candidate && phase==='placing') node.visible=false;
+      if (phase==='placing' && node!==particles && node!==footprint) node.visible=false;
     }
     fade.visible=candidate && reveal.value<1;
     try { renderer.render(scene,eye); }
@@ -207,16 +221,16 @@
     }
   }
 
-  for (const node of [ui,footprint,beam,outline,handOverlay,fade]) helpers.add(node);
+  for (const node of [ui,footprint,beam,particles,handOverlay,fade]) helpers.add(node);
   footprint.material.transparent=true; footprint.material.depthTest=false;
-  footprint.renderOrder=950; outline.renderOrder=950; ui.renderOrder=1100;
+  footprint.renderOrder=950; ui.renderOrder=1100;
   function message(text) {
-    text += '  ·  左 '+jointCounts.left+'/25  右 '+jointCounts.right+'/25';
+
     if (text === lastMessage) return;
     lastMessage = text; status.textContent = text;
     const ctx = labelCanvas.getContext('2d');
     ctx.clearRect(0, 0, 1024, 160);
-    ctx.fillStyle = 'rgba(23,33,30,.92)'; ctx.fillRect(0, 0, 1024, 160);
+    ctx.fillStyle = 'rgba(23,33,30,.50)'; ctx.fillRect(0, 0, 1024, 160);
     ctx.fillStyle = '#ffe4ba'; ctx.font = '38px sans-serif'; ctx.textAlign = 'center';
     ctx.fillText(text, 512, 95, 990);
     labelTexture.needsUpdate = true;
@@ -266,7 +280,8 @@
     phase = 'clearing'; phaseStart = now;
     locked = true; candidate = true; fishSelected = false; active = null;
     for (const state of hands.values()) state.action = null;
-    footprint.visible = outline.visible = true;
+    footprint.visible = true;
+    scaling = null; suppressPlacement = true;
   }
 
   function frame(now, frame) {
@@ -285,6 +300,8 @@
     // Evaluate gestures before changing the placement reference for this frame.
     const space = xr.getReferenceSpace();
     const samples = sources.map(source => [source, handState(source, frame, space)]);
+    if (phase==='placing' && samples.filter(([,sample])=>sample?.state.down).length>=2)
+      suppressPlacement=true;
     ui.position.copy(viewer.transform.position);
     ui.quaternion.copy(viewer.transform.orientation);
     // Convert the head-following menu into the scene's reference coordinates.
@@ -293,8 +310,9 @@
       ui.position.applyMatrix4(matrix.clone().invert());
       ui.quaternion.premultiply(placementRotation.clone().invert());
     }
-    ui.translateZ(-.75); ui.translateY(-.19);
+    ui.translateZ(-.95); ui.translateX(-.40); ui.translateY(-.30);
     fishTool.visible = menu.visible = phase === 'active';
+    confirm.visible = phase === 'placing' && candidate;
     const available = buttons.filter(b => b.visible);
     let hovered = null;
     ui.visible = true; ui.updateMatrixWorld(true);
@@ -314,8 +332,8 @@
       const menuHit = hasRay ? ray.intersectObjects(available, false)[0] : null;
       hovered = menuHit?.object;
       if (pressed) {
-        if (menuHit) state.action = menuHit.object === fishTool ? 'toggleFish' : menuHit.object === menu ? 'place' : 'exit';
-        else state.action = phase === 'active' && fishSelected ? 'fish' : phase === 'placing' && candidate ? 'confirm' : null;
+        if (menuHit) state.action = menuHit.object === confirm ? 'confirm' : menuHit.object === fishTool ? 'toggleFish' : menuHit.object === menu ? 'place' : 'exit';
+        else state.action = phase === 'active' && fishSelected ? 'fish' : null;
       }
       if (released) {
         const action = state.action; state.action = null;
@@ -339,40 +357,54 @@
         positions.setXYZ(1, end.x, end.y, end.z); positions.needsUpdate = true;
         beam.visible = true; beam.frustumCulled = false;
       }
-      if (!locked && !state.down && !menuHit) aimPlacement(frame, source, viewer);
+      if (!locked && !suppressPlacement && !state.down && !menuHit) aimPlacement(frame, source, viewer);
     }
 
+    const pinched=samples.filter(([,sample])=>sample?.state.down);
+    if (phase==='placing' && pinched.length>=2) {
+      const distance=pinched[0][1].point.distanceTo(pinched[1][1].point);
+      if (!scaling && distance>.06) scaling={distance,scale:roomScale};
+      if (scaling) {
+        roomScale=T.MathUtils.clamp(scaling.scale*distance/scaling.distance,.15,1.3);
+        shift.copy(pivot).multiplyScalar(1-roomScale);
+        scaleMatrix.makeScale(roomScale,roomScale,roomScale).setPosition(shift);
+      }
+      suppressPlacement=true;
+      for(const state of hands.values())state.action=null;
+    }
+    if (phase==='placing' && !pinched.length) {scaling=null;suppressPlacement=false;}
     if (phase === 'revealing') {
       const progress = T.MathUtils.clamp((now-phaseStart)/2200,0,1);
-      reveal.value = previewOpacity+(1-previewOpacity)*progress*progress*(3-2*progress);
+      reveal.value = progress*progress*(3-2*progress);
       if (progress >= 1) {
         phase = 'active';
         // A pinch started during appearance cannot release a fish later.
         for (const state of hands.values()) state.action = null;
       }
     } else if (phase === 'clearing') {
-      reveal.value = Math.max(previewOpacity,1-(now-phaseStart)/400);
-      if (reveal.value === previewOpacity) {
+      reveal.value = Math.max(0,1-(now-phaseStart)/400);
+      if (reveal.value === 0) {
         phase = 'placing'; locked = false; active = null;
         for (const state of hands.values()) state.action = null;
       }
-    } else reveal.value = phase === 'active' ? 1 : previewOpacity;
+    } else reveal.value = phase === 'active' ? 1 : 0;
     for (const b of buttons)
       b.material.color.setHex(b === hovered ? 0xffdfa0 : b === fishTool && fishSelected ? 0x9ae4ba : 0xffffff);
     footprint.visible = candidate && (phase === 'placing' || phase === 'clearing');
     footprint.position.set(seat.x,0,seat.z+.8);
-    outline.visible = candidate && (phase !== 'active');
-    outlineMaterial.opacity = phase === 'revealing' ? .7*(1-reveal.value) : .7;
-    personMarker.material.opacity = outlineMaterial.opacity;
+    particles.visible=candidate && phase!=='active';
+    particleMaterial.uniforms.time.value=now/1000;
+    particleMaterial.uniforms.gather.value=reveal.value;
+    particleMaterial.uniforms.alpha.value=.72*(1-reveal.value);
     // Joint samples and the renderer use the same reference space for this frame.
     drawHands(frame,sources);
-    if (!tracked) message('未追踪到手 · 请把双手放到面前并张开');
+    if (!tracked) message('请把双手放到面前');
     else if (phase === 'placing')
-      message(candidate ? '捏合并松开确认位置 · 右手指向地面调整' : '请用手指向附近地面');
-    else if (phase === 'revealing') message('位置已确认 · 教室正在显现');
-    else if (phase === 'clearing') message('正在重新放置 · 指向新位置');
-    else if (!fishSelected) message('已放置 · 选择「金鱼」开启互动');
-    else message(now < noticeUntil ? '手势已识别' : '捏合松开放鱼 · 指向下方按钮重新放置');
+      message(scaling ? '缩放 '+Math.round(roomScale*100)+'%' : candidate ? '双手捏合缩放 · 确认放置' : '指向地面选位');
+    else if (phase === 'revealing') message('教室正在显现');
+    else if (phase === 'clearing') message('正在调整场景');
+    else if (!fishSelected) message('选择「金鱼」开启互动');
+    else message(now < noticeUntil ? '手势已识别' : '捏合松开放鱼');
     if (phase === 'active') {
       paperPlane.update(dt);
       if (!paperPlane.active) goldfish.lookAt = !goldfish.busy ? nearest : null;
@@ -391,7 +423,8 @@
     renderer.setAnimationLoop(null); xr.setReferenceSpace(null); xr.enabled = false;
     scene.background = savedBackground; renderer.setClearAlpha(savedAlpha);
     shader.uniforms.mrView.value = 0; goldfish.lookAt = null;
-    ui.visible = footprint.visible = beam.visible = outline.visible = false;
+    ui.visible = footprint.visible = beam.visible = particles.visible = false;
+    scaling=null;suppressPlacement=false;
     drawHands(null,[]); fishSelected = false;
     reveal.value = 1; phase = 'placing'; phaseStart = 0;
     session = base = placedSpace = null;
@@ -420,5 +453,5 @@
       restore(); status.textContent = '无法进入 MR，请检查手部追踪权限。' + error.message;
     }
   };
-  button.title = 'MR v5 · 指向地面，捏合并松开确认教室位置';
+  button.title = 'MR v6 · 指向地面，捏合并松开确认教室位置';
 })();
