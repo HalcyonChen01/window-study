@@ -1,3 +1,6 @@
 Children ambience: staikov, Kids Long.wav, CC0.
 https://freesound.org/people/staikov/sounds/244331/
 Edited for this scene.
+
+Background music: an original ambient bed (soft piano tones and wind) generated with Web Audio in scene-audio.js.
+Placement, paper and throw cues in MR are synthesized locally as well.

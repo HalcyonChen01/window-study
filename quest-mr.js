@@ -4,7 +4,7 @@
   if (!navigator.xr) return;
   navigator.xr.isSessionSupported('immersive-ar').then(ok => {
     button.hidden = !ok;
-    if (ok) status.textContent = 'MR v11 · 指向地面捏一下放置 · 双手捏合缩放';
+    if (ok) status.textContent = 'MR v12 · 指向地面捏一下放置 · 双手捏合缩放';
   }).catch(() => {});
 
   const xr = renderer.xr;
@@ -408,6 +408,7 @@
         const best = carry.best.clone();
         if (!paperPlane.start({from:toRoom(handPlane.position), direction:best.normalize(), scale:carry.size/roomScale}))
           hint('等她坐回窗下再丢纸飞机',now,2.5);
+        else sceneAudio.cue('throw');
         const state = hands.get(carry.source);
         if (state) { state.palmSince = 0; state.action = null; }
         carry = null; handPlane.visible = false;
@@ -424,22 +425,26 @@
       if (goldfish.busy) { hint('等她坐回窗下再丢纸飞机',now,1.5); continue; }
       carry = {source, born:now, heldAt:now, lastAt:now, last:null, velocity:new T.Vector3(), trail:[], best:null,
         grab:palm.grab, size:T.MathUtils.clamp(roomScale*.7,.35,.55)};
+      sceneAudio.cue('paper');
       return;
     }
   }
 
-  function updateBeads(samples, show) {
+  function updateBeads(samples, show, now = 0) {
     for (const [source,sample] of samples) {
       let bead = beads.get(source);
       if (!bead) { bead = new T.Mesh(beadGeometry,beadMaterial); bead.renderOrder = 2100; bead.scale.setScalar(.001); beads.set(source,bead); beadGroup.add(bead); }
       const on = show && sample?.state.down && sample.state.action === 'fish';
       if (on) bead.position.copy(sample.pinch);
-      bead.scale.setScalar(T.MathUtils.lerp(bead.scale.x,on ? .016 : .001,.3)); bead.visible = bead.scale.x > .002;
+      bead.scale.setScalar(T.MathUtils.lerp(bead.scale.x,!on ? .001 : now-sample.state.pinchedAt < FISH_HOLD ? .004+.005*(now-sample.state.pinchedAt)/FISH_HOLD : .018,.3)); bead.visible = bead.scale.x > .002;
     }
     for (const [source,bead] of beads) if (!samples.some(([s]) => s === source)) { beadGroup.remove(bead); beads.delete(source); }
   }
 
   let bothSince = 0;
+  // How long a pinch must last to make a goldfish, and when the next may start.
+  const FISH_HOLD = 600;
+  let fishAfter = 0, shortPinches = 0;
   function frame(now, frame) {
     if (!frame || !base) return;
     const baseViewer = frame.getViewerPose(base);
@@ -500,7 +505,7 @@
           active = source; setPlacement(baseViewer);
         }
         if (sample.released && sample.state.action === 'place') {
-          sample.state.action = null; locked = true; phase = 'revealing'; phaseStart = now;
+          sample.state.action = null; locked = true; phase = 'revealing'; phaseStart = now; sceneAudio.cue('place');
         }
       }
       const aim = aims.get(active), held = hands.get(active)?.action === 'place';
@@ -527,12 +532,17 @@
         if (d < nearestDistance) { nearest = tip; nearestDistance = d; }
         if (!state.down && !carrying && now > state.quietUntil) goldfish.touchFish(tip);
         // A pinch made palm-up belongs to the plane or to Quest's own menu.
-        if (sample.pressed && pinched.length === 1 && !carrying && !(source.hand && palm?.level)) state.action = 'fish';
+        // A fish takes a deliberate, steady pinch: hold until the bead is full.
+        if (sample.pressed && pinched.length === 1 && !carrying && now > fishAfter && !(source.hand && palm?.level)) {
+          state.action = 'fish'; state.pinchedAt = now; state.pinchedFrom = sample.pinch.clone();
+        }
+        if (state.action === 'fish' && now-state.pinchedAt < FISH_HOLD && sample.pinch.distanceTo(state.pinchedFrom) > .1) state.action = null;
         if (sample.released && state.action === 'fish') {
           state.action = null;
-          if (goldfish.count >= 10) hint('金鱼已经够多了',now,2);
+          if (now-state.pinchedAt < FISH_HOLD) { if (shortPinches++ < 2) hint('多捏一会儿，光点变大再松开',now,2); }
+          else if (goldfish.count >= 6) hint('金鱼已经够多了',now,2);
           else {
-            goldfish.releaseFish(toRoom(sample.pinch));
+            goldfish.releaseFish(toRoom(sample.pinch)); fishAfter = now+1200;
             // Do not pop the new fish with the hand that just made it.
             state.quietUntil = now+2600;
             if (!goldfish.busy && goldfish.count < 5) hint('再放 '+(5-goldfish.count)+' 条，她会起身',now,1.8);
@@ -546,15 +556,15 @@
       reveal.value = progress*progress*(3-2*progress);
       if (progress >= 1) {
         phase = 'active'; clearActions(); bothSince = 0;
-        hint(controller ? '扣扳机放金鱼 · 按住侧键拿纸飞机，丢给她\n双扳机按住不放可重新调整'
-          : '捏一下放金鱼 · 掌心朝上托出纸飞机，丢给她\n双手捏住不放可重新调整',now,9);
+        hint(controller ? '按住扳机片刻再松开，放出金鱼 · 按住侧键拿纸飞机，丢给她\n双扳机按住不放可重新调整'
+          : '捏住片刻再松开，放出金鱼 · 掌心朝上托出纸飞机，丢给她\n双手捏住不放可重新调整',now,9);
       }
     } else if (phase === 'clearing') {
       reveal.value = Math.max(0,1-(now-phaseStart)/400);
       if (reveal.value === 0) { phase = 'placing'; locked = false; clearActions(); }
     } else reveal.value = phase === 'active' ? 1 : 0;
 
-    updateBeads(samples,phase === 'active');
+    updateBeads(samples,phase === 'active',now);
     footprint.visible = (phase === 'placing' && ready) || phase === 'clearing';
     footprint.position.set(pivot.x,0,pivot.z);
     particles.visible = phase !== 'active';
@@ -585,7 +595,7 @@
     renderer.setAnimationLoop(null); xr.setReferenceSpace(null); xr.enabled = false;
     scene.background = savedBackground; renderer.setClearAlpha(savedAlpha);
     shader.uniforms.mrView.value = 0; goldfish.lookAt = null;
-    leavePage.undo();
+    leavePage.undo(); sceneAudio.setImmersive(false); fishAfter = shortPinches = 0;
     label.visible = veil.visible = handPlane.visible = footprint.visible = beam.visible = particles.visible = false;
     scaling = carry = null; bothSince = hintUntil = 0; drawnHint = null; selecting.clear(); selectSeen.clear(); aimTrail = [];
     updateBeads([],false); drawHands(null,[]);
@@ -651,6 +661,7 @@
   button.onclick = async () => {
     button.disabled = true;
     try {
+      sceneAudio.setImmersive(true);
       await leavePage();
       session = await navigator.xr.requestSession('immersive-ar', {
         requiredFeatures: ['local-floor'], optionalFeatures: ['hand-tracking']
@@ -658,6 +669,8 @@
       xr.enabled = true; xr.setReferenceSpaceType('local-floor');
       await xr.setSession(session);
       session.addEventListener('end', restore, {once:true});
+      const current = session;
+      session.addEventListener('visibilitychange', () => { if (session === current) sceneAudio.setAsleep(current.visibilityState === 'hidden'); });
       session.addEventListener('selectstart', onSelectStart);
       session.addEventListener('selectend', onSelectEnd);
       base = xr.getReferenceSpace();
@@ -670,5 +683,5 @@
       restore(); status.textContent = '无法进入 MR：' + error.message;
     }
   };
-  button.title = 'MR v11 · 指向地面，捏一下放置教室';
+  button.title = 'MR v12 · 指向地面，捏一下放置教室';
 })();
